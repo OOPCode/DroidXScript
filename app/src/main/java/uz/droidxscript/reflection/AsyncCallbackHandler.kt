@@ -40,6 +40,8 @@ class AsyncCallbackHandler(
     private data class CallbackRegistration(
         val id: String,
         val active: AtomicBoolean,
+        @Volatile var handleId: String? = null,
+        val onRelease: () -> Unit = {},
     )
 
     private val nextCallbackSeq = AtomicLong(0L)
@@ -72,28 +74,14 @@ class AsyncCallbackHandler(
         interfaceClass: Class<*>,
         eventSink: CallbackEventSink,
         isCancelled: () -> Boolean = { false },
-    ): NativeHandleDescriptor {
+    ): CallbackHandleDescriptor {
         checkNotCancelled(isCancelled)
         accessController.checkListenerInterface(interfaceClass)
-
-        val registrations = sessionCallbacks.computeIfAbsent(sessionId) { mutableListOf() }
-        val callbackId = "cb-${nextCallbackSeq.incrementAndGet()}"
-        val activeFlag = AtomicBoolean(true)
-        val registration = CallbackRegistration(id = callbackId, active = activeFlag)
-
-        synchronized(registrations) {
-            registrations.removeAll { !it.active.get() }
-            if (registrations.size >= maxCallbacksPerSession) {
-                throw ReflectionException(
-                    ReflectionErrorCode.RESOURCE_LIMIT_EXCEEDED,
-                    "Callback registration limit ($maxCallbacksPerSession) exceeded for session '$sessionId'",
-                )
-            }
-            registrations.add(registration)
-        }
-
-        val proxy = try {
-            val loader = interfaceClass.classLoader ?: AsyncCallbackHandler::class.java.classLoader
+        val loader = interfaceClass.classLoader ?: AsyncCallbackHandler::class.java.classLoader
+        return registerCallbackInstance(
+            sessionId = sessionId,
+            isCancelled = isCancelled,
+        ) { callbackId, activeFlag ->
             Proxy.newProxyInstance(loader, arrayOf(interfaceClass)) { proxyInstance, method, rawArgs ->
                 handleProxyInvocation(
                     sessionId = sessionId,
@@ -106,20 +94,58 @@ class AsyncCallbackHandler(
                     eventSink = eventSink,
                 )
             }
+        }
+    }
+
+    /**
+     * Registers a session-scoped callback instance (dynamic proxy or abstract callback adapter)
+     * with bounded capacity and automatic cleanup on session termination.
+     */
+    fun registerCallbackInstance(
+        sessionId: String,
+        isCancelled: () -> Boolean = { false },
+        onRelease: () -> Unit = {},
+        factory: (callbackId: String, activeFlag: AtomicBoolean) -> Any,
+    ): CallbackHandleDescriptor {
+        checkNotCancelled(isCancelled)
+
+        val registrations = sessionCallbacks.computeIfAbsent(sessionId) { mutableListOf() }
+        val callbackId = "cb-${nextCallbackSeq.incrementAndGet()}"
+        val activeFlag = AtomicBoolean(true)
+        val registration = CallbackRegistration(
+            id = callbackId,
+            active = activeFlag,
+            onRelease = onRelease,
+        )
+
+        synchronized(registrations) {
+            registrations.removeAll { !it.active.get() }
+            if (registrations.size >= maxCallbacksPerSession) {
+                throw ReflectionException(
+                    ReflectionErrorCode.RESOURCE_LIMIT_EXCEEDED,
+                    "Callback registration limit ($maxCallbacksPerSession) exceeded for session '$sessionId'",
+                )
+            }
+            registrations.add(registration)
+        }
+
+        val instance = try {
+            factory(callbackId, activeFlag)
         } catch (t: Throwable) {
             activeFlag.set(false)
             synchronized(registrations) {
                 registrations.remove(registration)
             }
+            if (t is ReflectionException) throw t
             throw ReflectionException(
                 ReflectionErrorCode.INVOCATION_ERROR,
-                "Failed creating callback proxy for ${interfaceClass.name}: ${t.message}",
+                "Failed creating callback instance: ${t.message}",
                 t,
             )
         }
 
-        return try {
-            objectManager.register(sessionId, proxy, ownedCloseable = false)
+        val handleDescriptor = try {
+            objectManager.register(sessionId, instance, ownedCloseable = false)
         } catch (t: Throwable) {
             activeFlag.set(false)
             synchronized(registrations) {
@@ -127,6 +153,40 @@ class AsyncCallbackHandler(
             }
             throw t
         }
+        registration.handleId = handleDescriptor.handleId
+        return CallbackHandleDescriptor(
+            handleId = handleDescriptor.handleId,
+            className = handleDescriptor.className,
+            callbackId = callbackId,
+        )
+    }
+
+    fun releaseCallback(sessionId: String, callbackId: String): Boolean {
+        val list = sessionCallbacks[sessionId] ?: return false
+        val target = synchronized(list) {
+            val found = list.firstOrNull { it.id == callbackId }
+            if (found != null) {
+                list.remove(found)
+            }
+            found
+        } ?: return false
+        target.active.set(false)
+        runCatching { target.onRelease() }
+        return true
+    }
+
+    fun releaseByHandleId(sessionId: String, handleId: String): Boolean {
+        val list = sessionCallbacks[sessionId] ?: return false
+        val target = synchronized(list) {
+            val found = list.firstOrNull { it.handleId == handleId }
+            if (found != null) {
+                list.remove(found)
+            }
+            found
+        } ?: return false
+        target.active.set(false)
+        runCatching { target.onRelease() }
+        return true
     }
 
     fun activeCallbackCount(sessionId: String): Int {
@@ -138,11 +198,16 @@ class AsyncCallbackHandler(
 
     fun releaseSession(sessionId: String) {
         val list = sessionCallbacks.remove(sessionId) ?: return
-        synchronized(list) {
-            for (reg in list) {
+        val snapshot = synchronized(list) {
+            val copy = list.toList()
+            for (reg in copy) {
                 reg.active.set(false)
             }
             list.clear()
+            copy
+        }
+        for (reg in snapshot) {
+            runCatching { reg.onRelease() }
         }
     }
 
@@ -172,28 +237,47 @@ class AsyncCallbackHandler(
             }
         }
 
-        if (activeFlag.get() && !isCancelled()) {
-            val jsonArgs = JSONArray()
-            if (rawArgs != null) {
-                for (arg in rawArgs) {
-                    val converted = runCatching { typeConverter.toJs(sessionId, arg) }
-                        .getOrElse { arg?.toString() ?: org.json.JSONObject.NULL }
-                    jsonArgs.put(converted)
-                }
-            }
-            if (activeFlag.get() && !isCancelled()) {
-                runCatching {
-                    eventSink.onCallbackEvent(
-                        sessionId = sessionId,
-                        callbackId = callbackId,
-                        methodName = method.name,
-                        args = jsonArgs,
-                    )
-                }
-            }
-        }
+        emitCallbackEvent(
+            sessionId = sessionId,
+            callbackId = callbackId,
+            activeFlag = activeFlag,
+            isCancelled = isCancelled,
+            methodName = method.name,
+            rawArgs = rawArgs,
+            eventSink = eventSink,
+        )
 
         return defaultReturnValue(method.returnType)
+    }
+
+    internal fun emitCallbackEvent(
+        sessionId: String,
+        callbackId: String,
+        activeFlag: AtomicBoolean,
+        isCancelled: () -> Boolean,
+        methodName: String,
+        rawArgs: Array<Any?>?,
+        eventSink: CallbackEventSink,
+    ) {
+        if (!activeFlag.get() || isCancelled()) return
+        val jsonArgs = JSONArray()
+        if (rawArgs != null) {
+            for (arg in rawArgs) {
+                val converted = runCatching { typeConverter.toJs(sessionId, arg) }
+                    .getOrElse { arg?.toString() ?: org.json.JSONObject.NULL }
+                jsonArgs.put(converted)
+            }
+        }
+        if (activeFlag.get() && !isCancelled()) {
+            runCatching {
+                eventSink.onCallbackEvent(
+                    sessionId = sessionId,
+                    callbackId = callbackId,
+                    methodName = methodName,
+                    args = jsonArgs,
+                )
+            }
+        }
     }
 
     private fun defaultReturnValue(returnType: Class<*>): Any? {

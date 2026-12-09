@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.lang.reflect.Array as ReflectArray
 import java.math.BigDecimal
 import java.math.BigInteger
+import java.util.Base64
 import java.util.IdentityHashMap
 
 /**
@@ -320,6 +321,11 @@ class TypeConverter(
             is Enum<*> -> return value.name
         }
 
+        if (value is ByteArray && value.size > maxCollectionSize) {
+            accessController.checkReturnInstance(value)
+            return objectManager.register(sessionId, value, ownedCloseable = false).toJson()
+        }
+
         if (value.javaClass.isArray) {
             if (visited.containsKey(value)) {
                 throw ReflectionException(ReflectionErrorCode.INVOCATION_ERROR, "Cyclic array reference cannot be serialized")
@@ -392,6 +398,16 @@ class TypeConverter(
         return objectManager.register(sessionId, value, ownedCloseable = false).toJson()
     }
 
+    fun encodeBase64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+
+    fun decodeBase64(base64: String): ByteArray {
+        return try {
+            Base64.getDecoder().decode(base64)
+        } catch (e: IllegalArgumentException) {
+            throw ReflectionException(ReflectionErrorCode.INVALID_ARGS, "Invalid base64 string: ${e.message}", e)
+        }
+    }
+
     private fun decodeTypedHint(typeName: String, rawVal: Any?): DecodedArg {
         val normalized = typeName.trim().lowercase()
         return when (normalized) {
@@ -417,6 +433,43 @@ class TypeConverter(
                 val s = rawVal as? String
                     ?: throw ReflectionException(ReflectionErrorCode.INVALID_ARGS, "Typed hint 'string' requires a string value")
                 DecodedArg(rawVal, s, String::class.java, isNull = false)
+            }
+            "byte[]", "bytes" -> {
+                val bytes = when (rawVal) {
+                    is String -> {
+                        val decoded = decodeBase64(rawVal)
+                        if (decoded.size > MAX_BYTE_ARRAY_SIZE) {
+                            throw ReflectionException(
+                                ReflectionErrorCode.RESOURCE_LIMIT_EXCEEDED,
+                                "Byte array length (${decoded.size}) exceeds limit ($MAX_BYTE_ARRAY_SIZE)",
+                            )
+                        }
+                        decoded
+                    }
+                    is JSONArray -> {
+                        if (rawVal.length() > MAX_BYTE_ARRAY_SIZE) {
+                            throw ReflectionException(
+                                ReflectionErrorCode.RESOURCE_LIMIT_EXCEEDED,
+                                "Byte array length (${rawVal.length()}) exceeds limit ($MAX_BYTE_ARRAY_SIZE)",
+                            )
+                        }
+                        ByteArray(rawVal.length()) { idx ->
+                            val elem = rawVal.get(idx) as? Number
+                                ?: throw ReflectionException(ReflectionErrorCode.INVALID_ARGS, "Byte array elements must be numbers")
+                            val whole = exactWholeLongOrNull(elem)
+                                ?: throw ReflectionException(ReflectionErrorCode.INVALID_ARGS, "Byte array element '$elem' must be an integer")
+                            if (whole !in -128..255) {
+                                throw ReflectionException(ReflectionErrorCode.INVALID_ARGS, "Byte value $whole out of range (-128..255)")
+                            }
+                            whole.toByte()
+                        }
+                    }
+                    else -> throw ReflectionException(
+                        ReflectionErrorCode.INVALID_ARGS,
+                        "Typed hint '$typeName' requires a base64 string or byte array",
+                    )
+                }
+                DecodedArg(rawVal, bytes, ByteArray::class.java, isNull = false)
             }
             else -> throw ReflectionException(ReflectionErrorCode.INVALID_ARGS, "Unsupported __type hint: '$typeName'")
         }
@@ -771,6 +824,7 @@ class TypeConverter(
 
     companion object {
         const val DEFAULT_MAX_COLLECTION_SIZE = 512
+        const val MAX_BYTE_ARRAY_SIZE = 65_536
         const val MAX_RECURSION_DEPTH = 16
     }
 }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.Closeable
 import java.util.UUID
 import java.util.concurrent.ExecutorService
@@ -30,10 +31,12 @@ class DroidXBridge(
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
+    private val postLock = Any()
     private val bridgeContext = BridgeContext(
         scriptId = scriptId,
         sessionId = sessionId,
         isCancelled = { closed.get() },
+        postEvent = ::postEvent,
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "DroidXBridge").apply { isDaemon = true }
@@ -115,13 +118,25 @@ class DroidXBridge(
         }
     }
 
-    private fun postString(payload: String) {
-        val port = messagePort ?: return
+    fun postEvent(event: String, payload: JSONObject) {
         if (closed.get()) return
-        try {
-            port.postMessage(Message.createStringMessage(payload))
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to post bridge response", t)
+        val eventJson = BridgeProtocol.buildEvent(event, payload)
+        if (eventJson.toByteArray(Charsets.UTF_8).size > BridgeProtocol.MAX_MESSAGE_BYTES) {
+            onBridgeWarning("Dropped oversized bridge event '$event'")
+            return
+        }
+        postString(eventJson)
+    }
+
+    private fun postString(payload: String) {
+        synchronized(postLock) {
+            val port = messagePort ?: return
+            if (closed.get()) return
+            try {
+                port.postMessage(Message.createStringMessage(payload))
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to post bridge response", t)
+            }
         }
     }
 

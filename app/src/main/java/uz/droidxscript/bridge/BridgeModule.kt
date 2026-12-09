@@ -9,6 +9,7 @@ data class BridgeContext(
     val scriptId: String,
     val sessionId: String = scriptId,
     val isCancelled: () -> Boolean = { false },
+    val postEvent: (event: String, payload: JSONObject) -> Unit = { _, _ -> },
 )
 
 /**

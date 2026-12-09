@@ -23,6 +23,16 @@ object JsBootstrap {
             const port = await android.getNamedPort($quotedPortName);
             let nextRequestId = 0;
             const pendingRequests = new Map();
+            const callbackHandlers = new Map();
+            const handleToCallbackId = new Map();
+
+            function unregisterCallbackByHandle(handleId, callbackIdHint = null) {
+                const cbId = callbackIdHint || handleToCallbackId.get(handleId) || null;
+                handleToCallbackId.delete(handleId);
+                if (cbId) {
+                    callbackHandlers.delete(cbId);
+                }
+            }
 
             function createBridgeError(code, message) {
                 const err = new Error("[" + code + "] " + message);
@@ -37,7 +47,32 @@ object JsBootstrap {
                 } catch (_err) {
                     return;
                 }
-                if (!msg || msg.type !== "response" || typeof msg.id !== "string") {
+                if (!msg) {
+                    return;
+                }
+                if (msg.type === "event") {
+                    if (msg.event === "callback" && msg.payload && typeof msg.payload.callbackId === "string") {
+                        const handlerEntry = callbackHandlers.get(msg.payload.callbackId);
+                        if (!handlerEntry) {
+                            return;
+                        }
+                        const methodName = msg.payload.method;
+                        const wrappedArgs = Array.isArray(msg.payload.args)
+                            ? msg.payload.args.map(wrapAndroidValue)
+                            : [];
+                        try {
+                            if (typeof handlerEntry === "function") {
+                                handlerEntry(...wrappedArgs);
+                            } else if (handlerEntry && typeof handlerEntry[methodName] === "function") {
+                                handlerEntry[methodName](...wrappedArgs);
+                            }
+                        } catch (cbErr) {
+                            emitConsole("error", ["Callback error (" + String(methodName) + "):", cbErr]);
+                        }
+                    }
+                    return;
+                }
+                if (msg.type !== "response" || typeof msg.id !== "string") {
                     return;
                 }
                 const entry = pendingRequests.get(msg.id);
@@ -215,10 +250,11 @@ object JsBootstrap {
                 })
             });
 
-            function createHandleProxy(handleId, className) {
+            function createHandleProxy(handleId, className, callbackId = null) {
                 const target = Object.freeze({
                     __droidxHandle: handleId,
-                    className: className
+                    className: className,
+                    callbackId: callbackId
                 });
                 const proxy = new Proxy(target, {
                     get: (t, prop) => {
@@ -240,9 +276,18 @@ object JsBootstrap {
                         if (prop === "className" || prop === "${'$'}className") {
                             return t.className;
                         }
+                        if (prop === "callbackId" || prop === "${'$'}callbackId") {
+                            return t.callbackId;
+                        }
                         if (prop === "${'$'}release") {
                             return () => invoke("android.release", { handle: t.__droidxHandle })
-                                .then((res) => !!(res && res.released));
+                                .then((res) => {
+                                    const released = !!(res && res.released);
+                                    if (released) {
+                                        unregisterCallbackByHandle(t.__droidxHandle, t.callbackId);
+                                    }
+                                    return released;
+                                });
                         }
                         if (prop === "${'$'}get") {
                             return (fieldName) => {
@@ -255,6 +300,26 @@ object JsBootstrap {
                                     handle: t.__droidxHandle,
                                     field: fieldName
                                 }).then(unwrapAndroidResult);
+                            };
+                        }
+                        if (prop === "${'$'}set") {
+                            return function(fieldName, value, options = undefined) {
+                                if (typeof fieldName !== "string" || fieldName.length === 0) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Field name must be a non-empty string.")
+                                    );
+                                }
+                                if (arguments.length < 2 || value === undefined) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Field value must not be undefined.")
+                                    );
+                                }
+                                return invoke("android.setField", {
+                                    handle: t.__droidxHandle,
+                                    field: fieldName,
+                                    value: value,
+                                    mainThread: !!(options && options.mainThread)
+                                }).then(() => undefined);
                             };
                         }
                         if (prop === "${'$'}describe") {
@@ -333,6 +398,26 @@ object JsBootstrap {
                                 }).then(unwrapAndroidResult);
                             };
                         }
+                        if (prop === "${'$'}set") {
+                            return function(fieldName, value, options = undefined) {
+                                if (typeof fieldName !== "string" || fieldName.length === 0) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Field name must be a non-empty string.")
+                                    );
+                                }
+                                if (arguments.length < 2 || value === undefined) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Field value must not be undefined.")
+                                    );
+                                }
+                                return invoke("android.setStaticField", {
+                                    className: t.className,
+                                    field: fieldName,
+                                    value: value,
+                                    mainThread: !!(options && options.mainThread)
+                                }).then(() => undefined);
+                            };
+                        }
                         if (prop === "${'$'}describe") {
                             return () => invoke("android.describe", { className: t.className });
                         }
@@ -378,7 +463,8 @@ object JsBootstrap {
                     return value.map(wrapAndroidValue);
                 }
                 if (typeof value.__droidxHandle === "string" && typeof value.className === "string") {
-                    return createHandleProxy(value.__droidxHandle, value.className);
+                    const cbId = typeof value.callbackId === "string" ? value.callbackId : null;
+                    return createHandleProxy(value.__droidxHandle, value.className, cbId);
                 }
                 const out = {};
                 const keys = Object.keys(value);
@@ -415,6 +501,7 @@ object JsBootstrap {
 
             const androidApi = Object.freeze({
                 getContext: () => invoke("android.getContext", {}).then(wrapAndroidValue),
+                getActivity: () => invoke("android.getActivity", {}).then(wrapAndroidValue),
                 getSystemService: (name, options = undefined) => {
                     if (typeof name !== "string" || name.length === 0) {
                         return Promise.reject(createBridgeError("INVALID_ARGS", "Service name must be a non-empty string."));
@@ -505,6 +592,162 @@ object JsBootstrap {
                         field: field
                     }).then(unwrapAndroidResult);
                 },
+                setStaticField: function(className, field, value, options = undefined) {
+                    if (
+                        typeof className !== "string" || className.length === 0 ||
+                        typeof field !== "string" || field.length === 0
+                    ) {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "className and field must be non-empty strings.")
+                        );
+                    }
+                    if (arguments.length < 3 || value === undefined) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Field value must not be undefined."));
+                    }
+                    return invoke("android.setStaticField", {
+                        className: className,
+                        field: field,
+                        value: value,
+                        mainThread: !!(options && options.mainThread)
+                    }).then(() => undefined);
+                },
+                setField: function(handleOrId, field, value, options = undefined) {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    if (typeof field !== "string" || field.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Field name must be a non-empty string."));
+                    }
+                    if (arguments.length < 3 || value === undefined) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Field value must not be undefined."));
+                    }
+                    return invoke("android.setField", {
+                        handle: handleId,
+                        field: field,
+                        value: value,
+                        mainThread: !!(options && options.mainThread)
+                    }).then(() => undefined);
+                },
+                newArray: (componentType, spec) => {
+                    if (typeof componentType !== "string" || componentType.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "componentType must be a non-empty string."));
+                    }
+                    const payload = { componentType: componentType };
+                    if (typeof spec === "number") {
+                        payload.length = spec;
+                    } else if (Array.isArray(spec)) {
+                        payload.values = spec;
+                    } else if (spec && typeof spec === "object") {
+                        if (spec.length !== undefined) payload.length = spec.length;
+                        if (spec.values !== undefined) payload.values = spec.values;
+                        if (spec.base64 !== undefined) payload.base64 = spec.base64;
+                    } else {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "newArray requires a length, array, or options object.")
+                        );
+                    }
+                    return invoke("android.newArray", payload).then(wrapAndroidValue);
+                },
+                arrayLength: (handleOrId) => {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    return invoke("android.arrayLength", { handle: handleId }).then((res) => res ? res.length : 0);
+                },
+                arrayGet: (handleOrId, index) => {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    return invoke("android.arrayGet", { handle: handleId, index: index }).then(unwrapAndroidResult);
+                },
+                arraySet: function(handleOrId, index, value) {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    if (arguments.length < 3 || value === undefined) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Array element value must not be undefined."));
+                    }
+                    return invoke("android.arraySet", {
+                        handle: handleId,
+                        index: index,
+                        value: value
+                    }).then(() => undefined);
+                },
+                arrayToBase64: (handleOrId) => {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    return invoke("android.arrayToBase64", { handle: handleId }).then((res) => res ? res.base64 : "");
+                },
+                createCallback: (interfaceName, handlers) => {
+                    if (typeof interfaceName !== "string" || interfaceName.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "interfaceName must be a non-empty string."));
+                    }
+                    if (typeof handlers !== "function" && (handlers === null || typeof handlers !== "object")) {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "handlers must be a function or handler object.")
+                        );
+                    }
+                    return invoke("android.createCallback", { interfaceName: interfaceName }).then((res) => {
+                        if (res && typeof res.callbackId === "string") {
+                            callbackHandlers.set(res.callbackId, handlers);
+                            if (typeof res.__droidxHandle === "string") {
+                                handleToCallbackId.set(res.__droidxHandle, res.callbackId);
+                            }
+                        }
+                        return wrapAndroidValue(res);
+                    });
+                },
+                createBroadcastReceiver: (onReceive) => {
+                    const handler = typeof onReceive === "function"
+                        ? onReceive
+                        : (onReceive && typeof onReceive.onReceive === "function" ? onReceive : null);
+                    if (!handler) {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "createBroadcastReceiver requires an onReceive function.")
+                        );
+                    }
+                    return invoke("android.createBroadcastReceiver", {}).then((res) => {
+                        if (res && typeof res.callbackId === "string") {
+                            callbackHandlers.set(res.callbackId, handler);
+                            if (typeof res.__droidxHandle === "string") {
+                                handleToCallbackId.set(res.__droidxHandle, res.callbackId);
+                            }
+                        }
+                        return wrapAndroidValue(res);
+                    });
+                },
+                createNetworkCallback: (handlers) => {
+                    if (handlers === null || typeof handlers !== "object") {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "createNetworkCallback requires a handler object.")
+                        );
+                    }
+                    return invoke("android.createNetworkCallback", {}).then((res) => {
+                        if (res && typeof res.callbackId === "string") {
+                            callbackHandlers.set(res.callbackId, handlers);
+                            if (typeof res.__droidxHandle === "string") {
+                                handleToCallbackId.set(res.__droidxHandle, res.callbackId);
+                            }
+                        }
+                        return wrapAndroidValue(res);
+                    });
+                },
                 release: (handleOrId) => {
                     let handleId;
                     try {
@@ -512,9 +755,22 @@ object JsBootstrap {
                     } catch (err) {
                         return Promise.reject(err);
                     }
-                    return invoke("android.release", { handle: handleId }).then((res) => !!(res && res.released));
+                    const callbackIdHint = (handleOrId && typeof handleOrId === "object" && typeof handleOrId.${'$'}callbackId === "string")
+                        ? handleOrId.${'$'}callbackId
+                        : null;
+                    return invoke("android.release", { handle: handleId }).then((res) => {
+                        const released = !!(res && res.released);
+                        if (released) {
+                            unregisterCallbackByHandle(handleId, callbackIdHint);
+                        }
+                        return released;
+                    });
                 },
-                releaseAll: () => invoke("android.releaseAll", {}).then((res) => (res ? res.releasedCount : 0)),
+                releaseAll: () => invoke("android.releaseAll", {}).then((res) => {
+                    callbackHandlers.clear();
+                    handleToCallbackId.clear();
+                    return res ? res.releasedCount : 0;
+                }),
                 describe: (handleOrId) => {
                     let handleId;
                     try {
@@ -528,12 +784,42 @@ object JsBootstrap {
                 typed: (typeName, value) => ({ __type: typeName, value: value })
             });
 
+            const permissionsApi = Object.freeze({
+                check: (permission) => {
+                    if (typeof permission !== "string" || permission.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Permission must be a non-empty string."));
+                    }
+                    return invoke("permissions.check", { permission: permission });
+                },
+                checkMultiple: (permissions) => {
+                    if (!Array.isArray(permissions)) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "permissions must be an array."));
+                    }
+                    return invoke("permissions.checkMultiple", { permissions: permissions })
+                        .then((res) => (res && res.results) ? res.results : {});
+                },
+                request: (permission) => {
+                    if (typeof permission !== "string" || permission.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Permission must be a non-empty string."));
+                    }
+                    return invoke("permissions.request", { permission: permission });
+                },
+                requestMultiple: (permissions) => {
+                    if (!Array.isArray(permissions)) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "permissions must be an array."));
+                    }
+                    return invoke("permissions.requestMultiple", { permissions: permissions })
+                        .then((res) => (res && res.results) ? res.results : {});
+                }
+            });
+
             const droidxApi = Object.freeze({
                 device: Object.freeze({
                     getInfo: () => invoke("device.getInfo", {})
                 }),
                 storage: storageApi,
-                android: androidApi
+                android: androidApi,
+                permissions: permissionsApi
             });
             """.trimIndent()
         } else {
@@ -554,12 +840,23 @@ object JsBootstrap {
                 }),
                 android: Object.freeze({
                     getContext: unsupportedBridgeError,
+                    getActivity: unsupportedBridgeError,
                     getSystemService: unsupportedBridgeError,
                     newInstance: unsupportedBridgeError,
                     invokeStatic: unsupportedBridgeError,
                     invoke: unsupportedBridgeError,
                     getStaticField: unsupportedBridgeError,
                     getField: unsupportedBridgeError,
+                    setStaticField: unsupportedBridgeError,
+                    setField: unsupportedBridgeError,
+                    newArray: unsupportedBridgeError,
+                    arrayLength: unsupportedBridgeError,
+                    arrayGet: unsupportedBridgeError,
+                    arraySet: unsupportedBridgeError,
+                    arrayToBase64: unsupportedBridgeError,
+                    createCallback: unsupportedBridgeError,
+                    createBroadcastReceiver: unsupportedBridgeError,
+                    createNetworkCallback: unsupportedBridgeError,
                     release: unsupportedBridgeError,
                     releaseAll: unsupportedBridgeError,
                     describe: unsupportedBridgeError,
@@ -577,6 +874,12 @@ object JsBootstrap {
                         }
                     ),
                     typed: (typeName, value) => ({ __type: typeName, value: value })
+                }),
+                permissions: Object.freeze({
+                    check: unsupportedBridgeError,
+                    checkMultiple: unsupportedBridgeError,
+                    request: unsupportedBridgeError,
+                    requestMultiple: unsupportedBridgeError
                 })
             });
             """.trimIndent()

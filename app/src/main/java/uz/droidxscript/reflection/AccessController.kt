@@ -7,24 +7,42 @@ import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 
 /**
+ * Controls how [AccessController] authorizes Android/JVM classes, members, system services, and callbacks.
+ */
+enum class ReflectionAccessMode {
+    /** Explicit allowlist + broad denylist mode for sandboxed/restricted policies. */
+    STRICT,
+
+    /** Full access to public host Android/JVM APIs within OS permission boundaries, blocking only host-survival calls. */
+    FULL_HOST_ACCESS,
+}
+
+/**
  * Declarative security policy controlling allowlisted and denylisted classes, packages,
  * members, listener interfaces, and `Context.getSystemService` names.
  *
  * Explicit denylist rules always take precedence over allowlist rules.
  */
 data class ReflectionPolicy(
-    val deniedPackagePrefixes: Set<String> = DEFAULT_DENIED_PACKAGE_PREFIXES,
-    val deniedClasses: Set<String> = DEFAULT_DENIED_CLASSES,
-    val deniedMethodsByClass: Map<String, Set<String>> = DEFAULT_DENIED_METHODS_BY_CLASS,
+    val mode: ReflectionAccessMode = ReflectionAccessMode.FULL_HOST_ACCESS,
+    val deniedPackagePrefixes: Set<String> = emptySet(),
+    val deniedClasses: Set<String> = emptySet(),
+    val deniedMethodsByClass: Map<String, Set<String>> = HOST_SURVIVAL_DENIED_METHODS,
     val deniedFieldsByClass: Map<String, Set<String>> = emptyMap(),
-    val allowedMethodsByClass: Map<String, Set<String>> = DEFAULT_ALLOWED_METHODS_BY_CLASS,
-    val allowedPackagePrefixes: Set<String> = DEFAULT_ALLOWED_PACKAGE_PREFIXES,
-    val allowedClasses: Set<String> = DEFAULT_ALLOWED_CLASSES,
-    val allowedSystemServices: Set<String> = DEFAULT_ALLOWED_SYSTEM_SERVICES,
-    val allowedListenerInterfaces: Set<String> = DEFAULT_ALLOWED_LISTENER_INTERFACES,
+    val allowedMethodsByClass: Map<String, Set<String>> = emptyMap(),
+    val allowedPackagePrefixes: Set<String> = emptySet(),
+    val allowedClasses: Set<String> = emptySet(),
+    val allowedSystemServices: Set<String> = emptySet(),
+    val allowedListenerInterfaces: Set<String> = emptySet(),
     val allowSubclassFallbackForAndroidFramework: Boolean = true,
 ) {
     companion object {
+        val HOST_SURVIVAL_DENIED_METHODS = mapOf(
+            "*" to setOf("wait", "notify", "notifyAll", "finalize"),
+            "java.lang.System" to setOf("exit", "halt"),
+            "java.lang.Runtime" to setOf("exit", "halt"),
+            "android.os.Process" to setOf("killProcess", "sendSignal", "sendSignalQuiet"),
+        )
         val DEFAULT_DENIED_PACKAGE_PREFIXES = setOf(
             "java.lang.reflect.",
             "java.lang.invoke.",
@@ -274,7 +292,23 @@ data class ReflectionPolicy(
             "java.lang.Runnable",
         )
 
-        fun default(): ReflectionPolicy = ReflectionPolicy()
+        fun fullHostAccess(): ReflectionPolicy = ReflectionPolicy()
+
+        fun strict(): ReflectionPolicy = ReflectionPolicy(
+            mode = ReflectionAccessMode.STRICT,
+            deniedPackagePrefixes = DEFAULT_DENIED_PACKAGE_PREFIXES,
+            deniedClasses = DEFAULT_DENIED_CLASSES,
+            deniedMethodsByClass = DEFAULT_DENIED_METHODS_BY_CLASS,
+            deniedFieldsByClass = emptyMap(),
+            allowedMethodsByClass = DEFAULT_ALLOWED_METHODS_BY_CLASS,
+            allowedPackagePrefixes = DEFAULT_ALLOWED_PACKAGE_PREFIXES,
+            allowedClasses = DEFAULT_ALLOWED_CLASSES,
+            allowedSystemServices = DEFAULT_ALLOWED_SYSTEM_SERVICES,
+            allowedListenerInterfaces = DEFAULT_ALLOWED_LISTENER_INTERFACES,
+            allowSubclassFallbackForAndroidFramework = true,
+        )
+
+        fun default(): ReflectionPolicy = fullHostAccess()
     }
 }
 
@@ -313,7 +347,7 @@ class AccessController(
                 "Class '$className' is denylisted",
             )
         }
-        if (!isExplicitlyAllowedName(className)) {
+        if (policy.mode == ReflectionAccessMode.STRICT && !isExplicitlyAllowedName(className)) {
             throw ReflectionException(
                 ReflectionErrorCode.ACCESS_DENIED,
                 "Class '$className' is not in the reflection allowlist",
@@ -337,7 +371,7 @@ class AccessController(
                 "Class '${target.name}' is denylisted",
             )
         }
-        if (isClassAllowedForRuntimeUse(target)) {
+        if (policy.mode == ReflectionAccessMode.FULL_HOST_ACCESS || isClassAllowedForRuntimeUse(target)) {
             return
         }
         throw ReflectionException(
@@ -361,7 +395,15 @@ class AccessController(
     }
 
     fun checkSystemService(serviceName: String) {
-        if (serviceName.isBlank() || serviceName !in policy.allowedSystemServices) {
+        if (serviceName.isBlank()) {
+            val code = if (policy.mode == ReflectionAccessMode.STRICT) {
+                ReflectionErrorCode.ACCESS_DENIED
+            } else {
+                ReflectionErrorCode.INVALID_ARGS
+            }
+            throw ReflectionException(code, "System service name must not be blank")
+        }
+        if (policy.mode == ReflectionAccessMode.STRICT && serviceName !in policy.allowedSystemServices) {
             throw ReflectionException(
                 ReflectionErrorCode.ACCESS_DENIED,
                 "System service '$serviceName' is not allowlisted",
@@ -377,7 +419,7 @@ class AccessController(
                 "Constructor on '${targetClass.name}' is not public",
             )
         }
-        if (targetClass.name == "java.lang.Object") {
+        if (policy.mode == ReflectionAccessMode.STRICT && targetClass.name == "java.lang.Object") {
             throw ReflectionException(
                 ReflectionErrorCode.ACCESS_DENIED,
                 "Direct instantiation of 'java.lang.Object' is not permitted",
@@ -397,12 +439,14 @@ class AccessController(
                 "Method '${targetClass.name}.$methodName' is denylisted",
             )
         }
-        val restrictedMethods = policy.allowedMethodsByClass[targetClass.name]
-        if (restrictedMethods != null && methodName !in restrictedMethods && !isObjectSafeMethod(methodName)) {
-            throw ReflectionException(
-                ReflectionErrorCode.ACCESS_DENIED,
-                "Method '${targetClass.name}.$methodName' is not allowlisted",
-            )
+        if (policy.mode == ReflectionAccessMode.STRICT) {
+            val restrictedMethods = policy.allowedMethodsByClass[targetClass.name]
+            if (restrictedMethods != null && methodName !in restrictedMethods && !isObjectSafeMethod(methodName)) {
+                throw ReflectionException(
+                    ReflectionErrorCode.ACCESS_DENIED,
+                    "Method '${targetClass.name}.$methodName' is not allowlisted",
+                )
+            }
         }
     }
 
@@ -437,41 +481,43 @@ class AccessController(
             )
         }
 
-        if (!isDeclaringClassAllowedForMember(declaring, method.name)) {
-            throw ReflectionException(
-                ReflectionErrorCode.ACCESS_DENIED,
-                "Method '${declaring.name}.${method.name}' is not allowlisted",
-            )
-        }
-
-        val targetRestricted = policy.allowedMethodsByClass[targetClass.name]
-        if (targetRestricted != null && method.name !in targetRestricted) {
-            throw ReflectionException(
-                ReflectionErrorCode.ACCESS_DENIED,
-                "Method '${targetClass.name}.${method.name}' is not allowlisted",
-            )
-        }
-
-        val declaringRestricted = policy.allowedMethodsByClass[declaring.name]
-        if (declaringRestricted != null && method.name !in declaringRestricted) {
-            throw ReflectionException(
-                ReflectionErrorCode.ACCESS_DENIED,
-                "Method '${declaring.name}.${method.name}' is not allowlisted",
-            )
-        }
-
-        // Prevent escaping the system service allowlist via Context.getSystemService(Class)
-        if (method.name == "getSystemService" &&
-            CONTEXT_CLASS_NAMES.any { name ->
-                name == declaring.name || isAssignableToName(targetClass, name)
-            }
-        ) {
-            val paramTypes = method.parameterTypes
-            if (paramTypes.size != 1 || paramTypes[0] != String::class.java) {
+        if (policy.mode == ReflectionAccessMode.STRICT) {
+            if (!isDeclaringClassAllowedForMember(declaring, method.name)) {
                 throw ReflectionException(
                     ReflectionErrorCode.ACCESS_DENIED,
-                    "Only getSystemService(String) with an allowlisted service name is permitted",
+                    "Method '${declaring.name}.${method.name}' is not allowlisted",
                 )
+            }
+
+            val targetRestricted = policy.allowedMethodsByClass[targetClass.name]
+            if (targetRestricted != null && method.name !in targetRestricted) {
+                throw ReflectionException(
+                    ReflectionErrorCode.ACCESS_DENIED,
+                    "Method '${targetClass.name}.${method.name}' is not allowlisted",
+                )
+            }
+
+            val declaringRestricted = policy.allowedMethodsByClass[declaring.name]
+            if (declaringRestricted != null && method.name !in declaringRestricted) {
+                throw ReflectionException(
+                    ReflectionErrorCode.ACCESS_DENIED,
+                    "Method '${declaring.name}.${method.name}' is not allowlisted",
+                )
+            }
+
+            // Prevent escaping the system service allowlist via Context.getSystemService(Class)
+            if (method.name == "getSystemService" &&
+                CONTEXT_CLASS_NAMES.any { name ->
+                    name == declaring.name || isAssignableToName(targetClass, name)
+                }
+            ) {
+                val paramTypes = method.parameterTypes
+                if (paramTypes.size != 1 || paramTypes[0] != String::class.java) {
+                    throw ReflectionException(
+                        ReflectionErrorCode.ACCESS_DENIED,
+                        "Only getSystemService(String) with an allowlisted service name is permitted",
+                    )
+                }
             }
         }
     }
@@ -499,10 +545,22 @@ class AccessController(
                 "Field '${declaring.name}.${field.name}' is denylisted",
             )
         }
-        if (!isDeclaringClassAllowedForMember(declaring, memberName = null)) {
+        if (policy.mode == ReflectionAccessMode.STRICT &&
+            !isDeclaringClassAllowedForMember(declaring, memberName = null)
+        ) {
             throw ReflectionException(
                 ReflectionErrorCode.ACCESS_DENIED,
                 "Field '${declaring.name}.${field.name}' is not allowlisted",
+            )
+        }
+    }
+
+    fun checkFieldWrite(targetClass: Class<*>, field: Field) {
+        checkField(targetClass, field)
+        if (Modifier.isFinal(field.modifiers)) {
+            throw ReflectionException(
+                ReflectionErrorCode.ACCESS_DENIED,
+                "Cannot modify final field '${field.declaringClass.name}.${field.name}'",
             )
         }
     }
@@ -518,7 +576,7 @@ class AccessController(
                 "Listener interface '$className' is denylisted",
             )
         }
-        if (className !in policy.allowedListenerInterfaces) {
+        if (policy.mode == ReflectionAccessMode.STRICT && className !in policy.allowedListenerInterfaces) {
             throw ReflectionException(
                 ReflectionErrorCode.ACCESS_DENIED,
                 "Listener interface '$className' is not allowlisted",
@@ -533,13 +591,19 @@ class AccessController(
                 "Callback target '${iface.name}' must be an interface",
             )
         }
+        if (!Modifier.isPublic(iface.modifiers)) {
+            throw ReflectionException(
+                ReflectionErrorCode.ACCESS_DENIED,
+                "Listener interface '${iface.name}' is not public",
+            )
+        }
         if (isDeniedClassHierarchy(iface)) {
             throw ReflectionException(
                 ReflectionErrorCode.ACCESS_DENIED,
                 "Listener interface '${iface.name}' is denylisted",
             )
         }
-        if (iface.name !in policy.allowedListenerInterfaces) {
+        if (policy.mode == ReflectionAccessMode.STRICT && iface.name !in policy.allowedListenerInterfaces) {
             throw ReflectionException(
                 ReflectionErrorCode.ACCESS_DENIED,
                 "Listener interface '${iface.name}' is not allowlisted",
@@ -594,10 +658,12 @@ class AccessController(
         if (Proxy.isProxyClass(clazz)) {
             return clazz.interfaces.any { isDeniedClassHierarchy(it) }
         }
-        if (ClassLoader::class.java.isAssignableFrom(clazz)) return true
-        if (Thread::class.java.isAssignableFrom(clazz)) return true
-        if (ThreadGroup::class.java.isAssignableFrom(clazz)) return true
-        if (Process::class.java.isAssignableFrom(clazz)) return true
+        if (policy.mode == ReflectionAccessMode.STRICT) {
+            if (ClassLoader::class.java.isAssignableFrom(clazz)) return true
+            if (Thread::class.java.isAssignableFrom(clazz)) return true
+            if (ThreadGroup::class.java.isAssignableFrom(clazz)) return true
+            if (Process::class.java.isAssignableFrom(clazz)) return true
+        }
         var cur: Class<*>? = clazz
         while (cur != null && cur != Any::class.java) {
             if (isExplicitlyDeniedName(cur.name)) return true
@@ -702,11 +768,6 @@ class AccessController(
     }
 
     private fun isObjectSafeMethod(methodName: String): Boolean = methodName in OBJECT_SAFE_METHODS
-
-    private fun Class<*>.packageNameCompat(): String {
-        val lastDot = name.lastIndexOf('.')
-        return if (lastDot > 0) name.substring(0, lastDot) else ""
-    }
 
     companion object {
         private val PRIMITIVE_ALIAS_NAMES = setOf(

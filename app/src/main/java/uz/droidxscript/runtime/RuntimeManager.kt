@@ -25,8 +25,10 @@ import uz.droidxscript.bridge.BridgeDispatcher
 import uz.droidxscript.bridge.DeviceApiHandler
 import uz.droidxscript.bridge.DeviceBridgeModule
 import uz.droidxscript.bridge.DroidXBridge
+import uz.droidxscript.bridge.PermissionBridgeModule
 import uz.droidxscript.bridge.ReflectionBridgeModule
 import uz.droidxscript.bridge.StorageBridgeModule
+import uz.droidxscript.platform.PermissionCoordinator
 import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.scripts.ScriptRepository
 import uz.droidxscript.storage.ScriptStorageStore
@@ -44,6 +46,7 @@ class RuntimeManager(
     storageStore: ScriptStorageStore = ScriptStorageStore(context.applicationContext.filesDir),
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
     private val reflectionRuntime: ReflectionRuntime = ReflectionRuntime(context.applicationContext),
+    permissionCoordinator: PermissionCoordinator = PermissionCoordinator(context.applicationContext),
 ) {
     private val appContext = context.applicationContext
     private val bridgeDispatcher = BridgeDispatcher(
@@ -51,6 +54,7 @@ class RuntimeManager(
             DeviceBridgeModule(deviceApiHandler),
             StorageBridgeModule(storageStore),
             ReflectionBridgeModule(reflectionRuntime),
+            PermissionBridgeModule(permissionCoordinator),
         )
     )
     private val runtimeExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->

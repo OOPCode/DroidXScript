@@ -3,6 +3,8 @@ package uz.droidxscript
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -17,10 +19,18 @@ import uz.droidxscript.ui.theme.DroidXScriptTheme
 class MainActivity : ComponentActivity() {
 
     private lateinit var mainViewModel: MainViewModel
+    private lateinit var permissionLauncher: ActivityResultLauncher<Array<String>>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as MainApplication
+        permissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { results ->
+            app.permissionCoordinator.onPermissionsResult(results)
+        }
+        app.activityProvider.attach(this)
+        app.permissionCoordinator.attach(this, permissionLauncher)
         mainViewModel = ViewModelProvider(this, MainViewModel.factory(app))[MainViewModel::class.java]
 
         setContent {
@@ -66,5 +76,12 @@ class MainActivity : ComponentActivity() {
         if (::mainViewModel.isInitialized) {
             mainViewModel.flushSaveAsync()
         }
+    }
+
+    override fun onDestroy() {
+        val app = application as MainApplication
+        app.permissionCoordinator.detach(this, isChangingConfigurations = isChangingConfigurations)
+        app.activityProvider.detach(this)
+        super.onDestroy()
     }
 }

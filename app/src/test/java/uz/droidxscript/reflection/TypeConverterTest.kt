@@ -104,4 +104,53 @@ class TypeConverterTest {
         assertTrue(crossSessionErr is ReflectionException)
         assertEquals(ReflectionErrorCode.HANDLE_NOT_FOUND, (crossSessionErr as ReflectionException).code)
     }
+
+    @Test
+    fun largeByteArrayToJs_returnsNativeHandle_whileSmallByteArrayReturnsJsonArray() {
+        val objectManager = ObjectManager()
+        val converter = TypeConverter(objectManager, AccessController(), maxCollectionSize = 8)
+        val session = "sess-bytes"
+
+        val small = converter.toJs(session, byteArrayOf(1, 2, 3))
+        assertTrue(small is JSONArray)
+        assertEquals(3, (small as JSONArray).length())
+
+        val largeBytes = ByteArray(16) { it.toByte() }
+        val large = converter.toJs(session, largeBytes)
+        assertTrue(large is JSONObject)
+        val handleObj = large as JSONObject
+        val handleId = handleObj.getString(NativeHandleDescriptor.HANDLE_KEY)
+        assertEquals("[B", handleObj.getString(NativeHandleDescriptor.CLASS_NAME_KEY))
+        assertTrue(objectManager.requireHandle(session, handleId) === largeBytes)
+    }
+
+    @Test
+    fun typedHintByteArray_enforcesMaxByteArraySize() {
+        val objectManager = ObjectManager()
+        val converter = TypeConverter(objectManager, AccessController())
+        val session = "sess-bytes-limit"
+
+        val oversizedBase64 = converter.encodeBase64(ByteArray(TypeConverter.MAX_BYTE_ARRAY_SIZE + 1))
+        val b64Err = runCatching {
+            converter.unwrapArgument(
+                session,
+                JSONObject().put("__type", "byte[]").put("value", oversizedBase64),
+            )
+        }.exceptionOrNull()
+        assertTrue(b64Err is ReflectionException)
+        assertEquals(ReflectionErrorCode.RESOURCE_LIMIT_EXCEEDED, (b64Err as ReflectionException).code)
+
+        val oversizedJsonArray = JSONArray()
+        for (i in 0..TypeConverter.MAX_BYTE_ARRAY_SIZE) {
+            oversizedJsonArray.put(0)
+        }
+        val arrErr = runCatching {
+            converter.unwrapArgument(
+                session,
+                JSONObject().put("__type", "bytes").put("value", oversizedJsonArray),
+            )
+        }.exceptionOrNull()
+        assertTrue(arrErr is ReflectionException)
+        assertEquals(ReflectionErrorCode.RESOURCE_LIMIT_EXCEEDED, (arrErr as ReflectionException).code)
+    }
 }

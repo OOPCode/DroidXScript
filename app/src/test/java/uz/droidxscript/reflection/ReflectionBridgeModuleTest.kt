@@ -23,6 +23,9 @@ class ReflectionBridgeModuleTest {
         @JvmField
         val publicField: String = "field:$label"
 
+        @JvmField
+        var mutableCount: Int = 10
+
         val closed = AtomicBoolean(false)
 
         fun getChildBoxes(): List<SampleWidget> = listOf(SampleWidget("$label-child"))
@@ -39,16 +42,18 @@ class ReflectionBridgeModuleTest {
             @JvmField
             val VERSION_TAG: String = "v1.0"
 
+            @JvmField
+            var mutableStaticCounter: Int = 0
+
             @JvmStatic
             fun concat(a: String, b: Int): String = "$a#$b"
         }
     }
 
-    private fun newRuntime(testDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default): ReflectionRuntime {
-        val policy = ReflectionPolicy.default().copy(
-            allowedClasses = ReflectionPolicy.DEFAULT_ALLOWED_CLASSES + SampleWidget::class.java.name,
-            allowedListenerInterfaces = ReflectionPolicy.DEFAULT_ALLOWED_LISTENER_INTERFACES + Runnable::class.java.name,
-        )
+    private fun newRuntime(
+        testDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default,
+        policy: ReflectionPolicy = ReflectionPolicy.fullHostAccess(),
+    ): ReflectionRuntime {
         return ReflectionRuntime(
             appContext = null,
             policy = policy,
@@ -167,7 +172,11 @@ class ReflectionBridgeModuleTest {
     @Test
     fun bridgeErrorMapping_andCancellation_andCallbackCleanup() = runTest {
         val testDispatcher = StandardTestDispatcher(testScheduler)
-        val runtime = newRuntime(testDispatcher)
+        val strictPolicy = ReflectionPolicy.strict().copy(
+            allowedClasses = ReflectionPolicy.DEFAULT_ALLOWED_CLASSES + SampleWidget::class.java.name,
+            allowedListenerInterfaces = ReflectionPolicy.DEFAULT_ALLOWED_LISTENER_INTERFACES + Runnable::class.java.name,
+        )
+        val runtime = newRuntime(testDispatcher, strictPolicy)
         val dispatcher = BridgeDispatcher(listOf(ReflectionBridgeModule(runtime)))
         val ctx = BridgeContext(scriptId = "s", sessionId = "sess-err")
 
@@ -290,5 +299,161 @@ class ReflectionBridgeModuleTest {
         runtime.releaseSession("sess-err")
         proxyObj.run()
         assertEquals("Callback proxy must stop forwarding events after session release", 1, events.size)
+    }
+
+    @Test
+    fun fieldWrite_typedArrays_andBridgeCallbackEvents_workEndToEnd() = runTest {
+        val runtime = newRuntime()
+        val dispatcher = BridgeDispatcher(listOf(ReflectionBridgeModule(runtime)))
+        val postedEvents = mutableListOf<Pair<String, JSONObject>>()
+        val ctx = BridgeContext(
+            scriptId = "test",
+            sessionId = "sess-ops",
+            postEvent = { event, payload -> postedEvents.add(event to payload) },
+        )
+
+        // setStaticField + getStaticField
+        val setStatic = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "s1",
+                    "android.setStaticField",
+                    JSONObject()
+                        .put("className", SampleWidget::class.java.name)
+                        .put("field", "mutableStaticCounter")
+                        .put("value", 77),
+                ),
+                ctx,
+            )
+        )
+        assertTrue(setStatic.getBoolean("success"))
+        assertEquals(77, SampleWidget.mutableStaticCounter)
+
+        // setField + final field rejection
+        val wResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "s2",
+                    "android.newInstance",
+                    JSONObject()
+                        .put("className", SampleWidget::class.java.name)
+                        .put("args", JSONArray().put("f")),
+                ),
+                ctx,
+            )
+        )
+        val wHandle = wResp.getJSONObject("result").getString("__droidxHandle")
+        val setFieldResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "s3",
+                    "android.setField",
+                    JSONObject().put("handle", wHandle).put("field", "mutableCount").put("value", 99),
+                ),
+                ctx,
+            )
+        )
+        assertTrue(setFieldResp.getBoolean("success"))
+
+        val getFieldResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "s4",
+                    "android.getField",
+                    JSONObject().put("handle", wHandle).put("field", "mutableCount"),
+                ),
+                ctx,
+            )
+        )
+        assertEquals(99, getFieldResp.getJSONObject("result").getInt("value"))
+
+        val finalFieldResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "s5",
+                    "android.setField",
+                    JSONObject().put("handle", wHandle).put("field", "publicField").put("value", "nope"),
+                ),
+                ctx,
+            )
+        )
+        assertFalse(finalFieldResp.getBoolean("success"))
+        assertEquals(BridgeErrorCode.ACCESS_DENIED.name, finalFieldResp.getJSONObject("error").getString("code"))
+
+        // Byte array via base64 + length + get + set + arrayToBase64
+        val arrResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "a1",
+                    "android.newArray",
+                    JSONObject().put("componentType", "byte").put("base64", "AQID"),
+                ),
+                ctx,
+            )
+        )
+        assertTrue(arrResp.getBoolean("success"))
+        val arrHandle = arrResp.getJSONObject("result").getString("__droidxHandle")
+
+        val lenResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request("a2", "android.arrayLength", JSONObject().put("handle", arrHandle)),
+                ctx,
+            )
+        )
+        assertEquals(3, lenResp.getJSONObject("result").getInt("length"))
+
+        dispatcher.dispatch(
+            InboundBridgeMessage.Request(
+                "a3",
+                "android.arraySet",
+                JSONObject().put("handle", arrHandle).put("index", 1).put("value", 42),
+            ),
+            ctx,
+        )
+        val getArrResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "a4",
+                    "android.arrayGet",
+                    JSONObject().put("handle", arrHandle).put("index", 1),
+                ),
+                ctx,
+            )
+        )
+        assertEquals(42, getArrResp.getJSONObject("result").getInt("value"))
+
+        val b64Resp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request("a5", "android.arrayToBase64", JSONObject().put("handle", arrHandle)),
+                ctx,
+            )
+        )
+        assertEquals("ASoD", b64Resp.getJSONObject("result").getString("base64"))
+
+        // createCallback posts Host -> JS callback events via BridgeContext.postEvent
+        val cbResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "c1",
+                    "android.createCallback",
+                    JSONObject().put("interfaceName", Runnable::class.java.name),
+                ),
+                ctx,
+            )
+        )
+        assertTrue(cbResp.getBoolean("success"))
+        val cbHandle = cbResp.getJSONObject("result").getString("__droidxHandle")
+        val cbId = cbResp.getJSONObject("result").getString("callbackId")
+        val runnable = runtime.objectManager.requireHandle("sess-ops", cbHandle) as Runnable
+        runnable.run()
+
+        assertEquals(1, postedEvents.size)
+        assertEquals("callback", postedEvents[0].first)
+        assertEquals(cbId, postedEvents[0].second.getString("callbackId"))
+        assertEquals("run", postedEvents[0].second.getString("method"))
+
+        runtime.releaseSession("sess-ops")
+        runnable.run()
+        assertEquals(1, postedEvents.size)
     }
 }

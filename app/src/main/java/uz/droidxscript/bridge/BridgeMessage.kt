@@ -18,6 +18,7 @@ enum class BridgeErrorCode {
     HANDLE_NOT_FOUND,
     INVOCATION_ERROR,
     RESOURCE_LIMIT_EXCEEDED,
+    UNSUPPORTED,
     CANCELLED,
     INTERNAL_ERROR,
 }
@@ -200,6 +201,14 @@ object BridgeProtocol {
             .put("type", "response")
             .put("success", false)
             .put("error", errorObj)
+            .toString()
+    }
+
+    fun buildEvent(event: String, payload: JSONObject): String {
+        return JSONObject()
+            .put("type", "event")
+            .put("event", event)
+            .put("payload", payload)
             .toString()
     }
 }

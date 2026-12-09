@@ -3,6 +3,8 @@ package uz.droidxscript.bridge
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
+import uz.droidxscript.reflection.CallbackEventSink
+import uz.droidxscript.reflection.NativeHandleDescriptor
 import uz.droidxscript.reflection.ReflectionErrorCode
 import uz.droidxscript.reflection.ReflectionException
 import uz.droidxscript.reflection.ReflectionRequestContext
@@ -20,12 +22,23 @@ class ReflectionBridgeModule(
 
     override fun handlers(): Map<String, BridgeMethodHandler> = mapOf(
         "android.getContext" to ::handleGetContext,
+        "android.getActivity" to ::handleGetActivity,
         "android.getSystemService" to ::handleGetSystemService,
         "android.newInstance" to ::handleNewInstance,
         "android.invokeStatic" to ::handleInvokeStatic,
         "android.invoke" to ::handleInvoke,
         "android.getStaticField" to ::handleGetStaticField,
         "android.getField" to ::handleGetField,
+        "android.setStaticField" to ::handleSetStaticField,
+        "android.setField" to ::handleSetField,
+        "android.newArray" to ::handleNewArray,
+        "android.arrayLength" to ::handleArrayLength,
+        "android.arrayGet" to ::handleArrayGet,
+        "android.arraySet" to ::handleArraySet,
+        "android.arrayToBase64" to ::handleArrayToBase64,
+        "android.createCallback" to ::handleCreateCallback,
+        "android.createBroadcastReceiver" to ::handleCreateBroadcastReceiver,
+        "android.createNetworkCallback" to ::handleCreateNetworkCallback,
         "android.release" to ::handleRelease,
         "android.releaseAll" to ::handleReleaseAll,
         "android.describe" to ::handleDescribe,
@@ -37,6 +50,16 @@ class ReflectionBridgeModule(
     ): JSONObject {
         val descriptor = mapReflectionCall {
             reflectionRuntime.getContext(context.toReflectionContext())
+        }
+        return descriptor.toJson()
+    }
+
+    private suspend fun handleGetActivity(
+        context: BridgeContext,
+        @Suppress("UNUSED_PARAMETER") args: JSONObject,
+    ): JSONObject {
+        val descriptor = mapReflectionCall {
+            reflectionRuntime.getActivity(context.toReflectionContext())
         }
         return descriptor.toJson()
     }
@@ -129,6 +152,156 @@ class ReflectionBridgeModule(
         return JSONObject().put("value", value)
     }
 
+    private suspend fun handleSetStaticField(context: BridgeContext, args: JSONObject): JSONObject {
+        val className = requireNonBlankString(args, "className")
+        val field = requireNonBlankString(args, "field")
+        val value = requireValueArg(args)
+        val mainThread = optionalBoolean(args, "mainThread")
+        mapReflectionCall {
+            reflectionRuntime.setStaticField(
+                requestContext = context.toReflectionContext(),
+                className = className,
+                fieldName = field,
+                rawValue = value,
+                mainThread = mainThread,
+            )
+        }
+        return JSONObject().put("ok", true)
+    }
+
+    private suspend fun handleSetField(context: BridgeContext, args: JSONObject): JSONObject {
+        val handle = requireNonBlankString(args, "handle")
+        val field = requireNonBlankString(args, "field")
+        val value = requireValueArg(args)
+        val mainThread = optionalBoolean(args, "mainThread")
+        mapReflectionCall {
+            reflectionRuntime.setField(
+                requestContext = context.toReflectionContext(),
+                handleId = handle,
+                fieldName = field,
+                rawValue = value,
+                mainThread = mainThread,
+            )
+        }
+        return JSONObject().put("ok", true)
+    }
+
+    private suspend fun handleNewArray(context: BridgeContext, args: JSONObject): JSONObject {
+        val componentType = requireNonBlankString(args, "componentType")
+        val length = optionalInt(args, "length")
+        val values = if (args.has("values") && args.get("values") != JSONObject.NULL) {
+            args.get("values") as? JSONArray ?: throw BridgeException(
+                BridgeErrorCode.INVALID_ARGS,
+                "Argument 'values' must be an array",
+            )
+        } else {
+            null
+        }
+        val base64 = if (args.has(NativeHandleDescriptor.BASE64_KEY) && args.get(NativeHandleDescriptor.BASE64_KEY) != JSONObject.NULL) {
+            args.get(NativeHandleDescriptor.BASE64_KEY) as? String ?: throw BridgeException(
+                BridgeErrorCode.INVALID_ARGS,
+                "Argument '${NativeHandleDescriptor.BASE64_KEY}' must be a string",
+            )
+        } else {
+            null
+        }
+        val descriptor = mapReflectionCall {
+            reflectionRuntime.newArray(
+                requestContext = context.toReflectionContext(),
+                componentClassName = componentType,
+                length = length,
+                values = values,
+                base64 = base64,
+            )
+        }
+        return descriptor.toJson()
+    }
+
+    private suspend fun handleArrayLength(context: BridgeContext, args: JSONObject): JSONObject {
+        val handle = requireNonBlankString(args, "handle")
+        val len = mapReflectionCall {
+            reflectionRuntime.arrayLength(context.toReflectionContext(), handle)
+        }
+        return JSONObject().put("length", len)
+    }
+
+    private suspend fun handleArrayGet(context: BridgeContext, args: JSONObject): JSONObject {
+        val handle = requireNonBlankString(args, "handle")
+        val index = requireInt(args, "index")
+        val value = mapReflectionCall {
+            reflectionRuntime.arrayGet(context.toReflectionContext(), handle, index)
+        }
+        return JSONObject().put("value", value)
+    }
+
+    private suspend fun handleArraySet(context: BridgeContext, args: JSONObject): JSONObject {
+        val handle = requireNonBlankString(args, "handle")
+        val index = requireInt(args, "index")
+        val value = requireValueArg(args)
+        mapReflectionCall {
+            reflectionRuntime.arraySet(context.toReflectionContext(), handle, index, value)
+        }
+        return JSONObject().put("ok", true)
+    }
+
+    private suspend fun handleArrayToBase64(context: BridgeContext, args: JSONObject): JSONObject {
+        val handle = requireNonBlankString(args, "handle")
+        val b64 = mapReflectionCall {
+            reflectionRuntime.arrayToBase64(context.toReflectionContext(), handle)
+        }
+        return JSONObject().put(NativeHandleDescriptor.BASE64_KEY, b64)
+    }
+
+    private suspend fun handleCreateCallback(context: BridgeContext, args: JSONObject): JSONObject {
+        val interfaceName = requireNonBlankString(args, "interfaceName")
+        val descriptor = mapReflectionCall {
+            reflectionRuntime.createCallbackProxy(
+                requestContext = context.toReflectionContext(),
+                interfaceClassName = interfaceName,
+                eventSink = callbackSink(context),
+            )
+        }
+        return descriptor.toJson()
+    }
+
+    private suspend fun handleCreateBroadcastReceiver(
+        context: BridgeContext,
+        @Suppress("UNUSED_PARAMETER") args: JSONObject,
+    ): JSONObject {
+        val descriptor = mapReflectionCall {
+            reflectionRuntime.createBroadcastReceiver(
+                requestContext = context.toReflectionContext(),
+                eventSink = callbackSink(context),
+            )
+        }
+        return descriptor.toJson()
+    }
+
+    private suspend fun handleCreateNetworkCallback(
+        context: BridgeContext,
+        @Suppress("UNUSED_PARAMETER") args: JSONObject,
+    ): JSONObject {
+        val descriptor = mapReflectionCall {
+            reflectionRuntime.createNetworkCallback(
+                requestContext = context.toReflectionContext(),
+                eventSink = callbackSink(context),
+            )
+        }
+        return descriptor.toJson()
+    }
+
+    private fun callbackSink(context: BridgeContext): CallbackEventSink {
+        return CallbackEventSink { _, callbackId, methodName, args ->
+            if (!context.isCancelled()) {
+                val payload = JSONObject()
+                    .put("callbackId", callbackId)
+                    .put("method", methodName)
+                    .put("args", args)
+                context.postEvent("callback", payload)
+            }
+        }
+    }
+
     private suspend fun handleRelease(context: BridgeContext, args: JSONObject): JSONObject {
         val handle = requireNonBlankString(args, "handle")
         val released = mapReflectionCall {
@@ -170,7 +343,7 @@ class ReflectionBridgeModule(
                             "Argument 'className' must be a non-blank string",
                         )
                     }
-                    reflectionRuntime.describeClass(className)
+                    reflectionRuntime.describeClass(context.toReflectionContext(), className)
                 }
                 else -> {
                     throw BridgeException(
@@ -227,6 +400,45 @@ class ReflectionBridgeModule(
             BridgeErrorCode.INVALID_ARGS,
             "Argument '$key' must be a boolean",
         )
+    }
+
+    private fun requireValueArg(args: JSONObject): Any {
+        if (!args.has("value")) {
+            throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument 'value' is required")
+        }
+        return args.get("value")
+    }
+
+    private fun optionalInt(args: JSONObject, key: String): Int? {
+        if (!args.has(key) || args.get(key) == JSONObject.NULL) return null
+        return requireInt(args, key)
+    }
+
+    private fun requireInt(args: JSONObject, key: String): Int {
+        if (!args.has(key)) {
+            throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument '$key' must be an integer")
+        }
+        val raw = args.get(key)
+        val num = raw as? Number ?: throw BridgeException(
+            BridgeErrorCode.INVALID_ARGS,
+            "Argument '$key' must be an integer",
+        )
+        return when (num) {
+            is Byte, is Short, is Int -> num.toInt()
+            is Long -> {
+                if (num !in Int.MIN_VALUE..Int.MAX_VALUE) {
+                    throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument '$key' out of Int range")
+                }
+                num.toInt()
+            }
+            else -> {
+                val d = num.toDouble()
+                if (!d.isFinite() || d % 1.0 != 0.0 || d < Int.MIN_VALUE.toDouble() || d > Int.MAX_VALUE.toDouble()) {
+                    throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument '$key' must be an integer")
+                }
+                d.toInt()
+            }
+        }
     }
 
     private inline fun <T> mapReflectionCall(block: () -> T): T {

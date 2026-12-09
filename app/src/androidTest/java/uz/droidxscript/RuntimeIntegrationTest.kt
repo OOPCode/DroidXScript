@@ -525,7 +525,7 @@ class RuntimeIntegrationTest {
     }
 
     @Test
-    fun test14_reflectionBlockedAccessFailsCleanlyWithoutCrashingRuntime() = runBlocking {
+    fun test14_fullHostAccessAllowsBroadApis_whileHostSurvivalCallsFailCleanly() = runBlocking {
         val result = runtimeManager.executeScript(
             """
             (async () => {
@@ -539,20 +539,31 @@ class RuntimeIntegrationTest {
               }
 
               const ctx = await droidx.android.getContext();
-              const RuntimeClass = droidx.android.class("java.lang.Runtime");
-              const ProcessBuilderClass = droidx.android.class("java.lang.ProcessBuilder");
-              const DexClassLoaderClass = droidx.android.class("dalvik.system.DexClassLoader");
+              const pkg = await ctx.getPackageName();
+              const conn = await droidx.android.getSystemService("connectivity");
+              const vib = await droidx.android.getSystemService("vibrator");
+              const filesDir = await ctx.getFilesDir();
+              const filesPath = await filesDir.getAbsolutePath();
+
+              const FileClass = droidx.android.class("java.io.File");
+              const fileObj = await FileClass.${'$'}new(filesPath);
+              const fileExists = await fileObj.exists();
+
               const SystemClass = droidx.android.class("java.lang.System");
-              const JavaClass = droidx.android.class("java.lang.Class");
+              const RuntimeClass = droidx.android.class("java.lang.Runtime");
+              const rt = await RuntimeClass.getRuntime();
+              const ProcessClass = droidx.android.class("android.os.Process");
+              const myPid = await ProcessClass.myPid();
 
               return {
-                runtimeCode: await captureErrorCode(() => RuntimeClass.getRuntime()),
-                processBuilderCode: await captureErrorCode(() => ProcessBuilderClass.${'$'}new(["echo"])),
-                dexLoaderCode: await captureErrorCode(() => DexClassLoaderClass.toString()),
+                pkg,
+                hasConn: !!conn.${'$'}handle,
+                hasVib: !!vib.${'$'}handle,
+                fileExists,
+                hasPid: typeof myPid === "number" && myPid > 0,
                 systemExitCode: await captureErrorCode(() => SystemClass.exit(1)),
-                classForNameCode: await captureErrorCode(() => JavaClass.forName("android.os.Build")),
-                activityServiceCode: await captureErrorCode(() => droidx.android.getSystemService("activity")),
-                filesDirCode: await captureErrorCode(() => ctx.getFilesDir())
+                runtimeExitCode: await captureErrorCode(() => rt.exit(1)),
+                killProcessCode: await captureErrorCode(() => ProcessClass.killProcess(0))
               };
             })();
             """.trimIndent()
@@ -560,13 +571,14 @@ class RuntimeIntegrationTest {
 
         assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
         val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
-        assertEquals("ACCESS_DENIED", json.getString("runtimeCode"))
-        assertEquals("ACCESS_DENIED", json.getString("processBuilderCode"))
-        assertEquals("ACCESS_DENIED", json.getString("dexLoaderCode"))
+        assertEquals("uz.droidxscript", json.getString("pkg"))
+        assertTrue(json.getBoolean("hasConn"))
+        assertTrue(json.getBoolean("hasVib"))
+        assertTrue(json.getBoolean("fileExists"))
+        assertTrue(json.getBoolean("hasPid"))
         assertEquals("ACCESS_DENIED", json.getString("systemExitCode"))
-        assertEquals("ACCESS_DENIED", json.getString("classForNameCode"))
-        assertEquals("ACCESS_DENIED", json.getString("activityServiceCode"))
-        assertEquals("ACCESS_DENIED", json.getString("filesDirCode"))
+        assertEquals("ACCESS_DENIED", json.getString("runtimeExitCode"))
+        assertEquals("ACCESS_DENIED", json.getString("killProcessCode"))
 
         assertEquals(RuntimeStatus.READY, runtimeManager.snapshot.value.status)
         val recovery = runtimeManager.executeScript("2 + 3;")
@@ -642,6 +654,204 @@ class RuntimeIntegrationTest {
             scriptRepository.deleteScript(scriptA.id)
             scriptRepository.deleteScript(scriptB.id)
         }
+    }
+
+    @Test
+    fun test16_reflectionFieldWriteAndTypedArrays() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              const Rect = droidx.android.class("android.graphics.Rect");
+              const rect = await Rect.${'$'}new(1, 2, 10, 20);
+              await rect.${'$'}set("left", 15);
+              await rect.${'$'}set("bottom", 45);
+              const left = await rect.${'$'}get("left");
+              const width = await rect.width();
+              const height = await rect.height();
+
+              const bytes = await droidx.android.newArray("byte", { base64: "AQIDBA==" });
+              const byteLen = await droidx.android.arrayLength(bytes);
+              await droidx.android.arraySet(bytes, 1, 99);
+              const secondByte = await droidx.android.arrayGet(bytes, 1);
+              const updatedB64 = await droidx.android.arrayToBase64(bytes);
+
+              const strArr = await droidx.android.newArray("java.lang.String", ["hello", "droidx"]);
+              const firstStr = await droidx.android.arrayGet(strArr, 0);
+              const secondStr = await droidx.android.arrayGet(strArr, 1);
+
+              return { left, width, height, byteLen, secondByte, updatedB64, firstStr, secondStr };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertEquals(15, json.getInt("left"))
+        assertEquals(-5, json.getInt("width")) // 10 - 15
+        assertEquals(43, json.getInt("height")) // 45 - 2
+        assertEquals(4, json.getInt("byteLen"))
+        assertEquals(99, json.getInt("secondByte"))
+        assertEquals("AWMDBA==", json.getString("updatedB64"))
+        assertEquals("hello", json.getString("firstStr"))
+        assertEquals("droidx", json.getString("secondStr"))
+    }
+
+    @Test
+    fun test17_reflectionCallbacksInterfaceAndBroadcastReceiverAndNetworkCallback() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              let runnableCount = 0;
+              const runnable = await droidx.android.createCallback("java.lang.Runnable", () => {
+                runnableCount++;
+              });
+              await runnable.run();
+
+              let receivedAction = null;
+              let receivedExtra = null;
+              let callbackError = null;
+              const receiver = await droidx.android.createBroadcastReceiver((_ctx, intent) => {
+                Promise.all([
+                  intent.getAction(),
+                  intent.getStringExtra("msg")
+                ]).then(([action, extra]) => {
+                  receivedAction = action;
+                  receivedExtra = extra;
+                }).catch((err) => {
+                  callbackError = err.message || String(err);
+                });
+              });
+
+              const ctx = await droidx.android.getContext();
+              const pkg = await ctx.getPackageName();
+              const actionName = pkg + ".TEST_BROADCAST";
+              const IntentFilter = droidx.android.class("android.content.IntentFilter");
+              const filter = await IntentFilter.${'$'}new(actionName);
+
+              const Version = droidx.android.class("android.os.Build${'$'}VERSION");
+              const sdk = await Version.${'$'}get("SDK_INT");
+              if (sdk >= 33) {
+                const Context = droidx.android.class("android.content.Context");
+                const notExported = await Context.${'$'}get("RECEIVER_NOT_EXPORTED");
+                await ctx.registerReceiver(receiver, filter, notExported);
+              } else {
+                await ctx.registerReceiver(receiver, filter);
+              }
+
+              const Intent = droidx.android.class("android.content.Intent");
+              const broadcastIntent = await Intent.${'$'}new(actionName);
+              await broadcastIntent.setPackage(pkg);
+              await broadcastIntent.putExtra("msg", "hello-broadcast");
+              await ctx.sendBroadcast(broadcastIntent);
+
+              const netCb = await droidx.android.createNetworkCallback({
+                onAvailable: () => {}
+              });
+              const netCbClass = netCb.${'$'}className;
+              const hasCallbackId = typeof netCb.${'$'}callbackId === "string" && netCb.${'$'}callbackId.startsWith("cb-");
+
+              for (let i = 0; i < 60 && receivedExtra === null && callbackError === null; i++) {
+                await droidx.device.getInfo();
+              }
+
+              await ctx.unregisterReceiver(receiver);
+              await receiver.${'$'}release();
+              await netCb.${'$'}release();
+              await runnable.${'$'}release();
+
+              return {
+                runnableCount,
+                receivedAction,
+                receivedExtra,
+                callbackError,
+                hasCallbackId,
+                netCbClass
+              };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertEquals(1, json.getInt("runnableCount"))
+        assertEquals("uz.droidxscript.TEST_BROADCAST", json.getString("receivedAction"))
+        assertEquals("hello-broadcast", json.getString("receivedExtra"))
+        assertTrue(json.getBoolean("hasCallbackId"))
+        assertTrue(json.getString("netCbClass").isNotBlank())
+    }
+
+    @Test
+    fun test18_permissionsCheckAndNormalPermissionsGranted() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              const internet = await droidx.permissions.check("android.permission.INTERNET");
+              const multi = await droidx.permissions.checkMultiple([
+                "android.permission.INTERNET",
+                "android.permission.ACCESS_NETWORK_STATE",
+                "android.permission.VIBRATE",
+                "android.permission.CAMERA"
+              ]);
+              const reqInternet = await droidx.permissions.request("android.permission.INTERNET");
+              return { internet, multi, reqInternet };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertTrue(json.getJSONObject("internet").getBoolean("granted"))
+        assertEquals("granted", json.getJSONObject("internet").getString("status"))
+        val multi = json.getJSONObject("multi")
+        assertTrue(multi.getBoolean("android.permission.INTERNET"))
+        assertTrue(multi.getBoolean("android.permission.ACCESS_NETWORK_STATE"))
+        assertTrue(multi.getBoolean("android.permission.VIBRATE"))
+        assertFalse(multi.getBoolean("android.permission.CAMERA"))
+        assertTrue(json.getJSONObject("reqInternet").getBoolean("granted"))
+    }
+
+    @Test
+    fun test19_largeByteArrayReturnsNativeHandle_andStringHandleReleaseCleansCallback() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              const bigText = "A".repeat(700);
+              const Str = droidx.android.class("java.lang.String");
+              const jStr = await Str.${'$'}new(bigText);
+              const bytesHandle = await jStr.getBytes("UTF-8");
+              const len = await droidx.android.arrayLength(bytesHandle);
+              const firstByte = await droidx.android.arrayGet(bytesHandle, 0);
+
+              let cbCalls = 0;
+              const cb = await droidx.android.createCallback("java.lang.Runnable", () => {
+                cbCalls++;
+              });
+              await cb.run();
+              const releasedByStringId = await droidx.android.release(cb.${'$'}handle);
+
+              await bytesHandle.${'$'}release();
+              await jStr.${'$'}release();
+
+              return {
+                isHandle: typeof bytesHandle.${'$'}handle === "string",
+                className: bytesHandle.${'$'}className,
+                len,
+                firstByte,
+                cbCalls,
+                releasedByStringId
+              };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertTrue(json.getBoolean("isHandle"))
+        assertEquals("[B", json.getString("className"))
+        assertEquals(700, json.getInt("len"))
+        assertEquals(65, json.getInt("firstByte")) // 'A'
+        assertEquals(1, json.getInt("cbCalls"))
+        assertTrue(json.getBoolean("releasedByStringId"))
     }
 
     private suspend fun awaitConsoleEntry(

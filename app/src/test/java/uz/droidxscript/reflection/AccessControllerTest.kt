@@ -7,13 +7,80 @@ import java.net.URLClassLoader
 
 class AccessControllerTest {
 
-    private val accessController = AccessController()
-    private val classResolver = ClassResolver(accessController)
-
     private class CustomTestClassLoader : ClassLoader()
 
+    @Suppress("unused")
+    class FieldTarget {
+        @JvmField
+        var mutableValue: Int = 1
+
+        @JvmField
+        val finalValue: Int = 2
+
+        companion object {
+            @JvmField
+            var mutableStatic: String = "a"
+
+            @JvmField
+            val finalStatic: String = "b"
+        }
+    }
+
     @Test
-    fun allowlistedPackagesAndClasses_passValidation() {
+    fun fullHostAccess_isDefault_allowsBroadApis_andBlocksHostSurvivalCalls() {
+        val fullController = AccessController()
+        assertEquals(ReflectionAccessMode.FULL_HOST_ACCESS, fullController.policy.mode)
+        val fullResolver = ClassResolver(fullController)
+
+        // Broad Android / JVM / androidx classes and services are allowed
+        fullController.checkClassName("android.app.Activity")
+        fullController.checkClassName("android.bluetooth.BluetoothAdapter")
+        fullController.checkClassName("java.io.File")
+        fullController.checkClassName("java.lang.Runtime")
+        fullController.checkSystemService("connectivity")
+        fullController.checkSystemService("activity")
+        fullController.checkSystemService("vibrator")
+        fullController.checkListenerClassName("java.lang.Runnable")
+        assertEquals(java.io.File::class.java, fullResolver.resolve("java.io.File"))
+
+        // Host-survival methods remain strictly blocked
+        val systemClass = System::class.java
+        assertAccessDenied {
+            fullController.checkMethod(systemClass, systemClass.getMethod("exit", Int::class.javaPrimitiveType))
+        }
+        assertAccessDenied {
+            fullController.checkMethodNameNotDenied(systemClass, "halt")
+        }
+        val runtimeClass = Runtime::class.java
+        assertAccessDenied {
+            fullController.checkMethod(runtimeClass, runtimeClass.getMethod("exit", Int::class.javaPrimitiveType))
+        }
+        assertAccessDenied {
+            fullController.checkMethod(runtimeClass, runtimeClass.getMethod("halt", Int::class.javaPrimitiveType))
+        }
+        assertAccessDenied {
+            fullController.checkMethod(Any::class.java, Any::class.java.getMethod("wait"))
+        }
+        assertAccessDenied {
+            fullController.checkMethod(Any::class.java, Any::class.java.getMethod("notify"))
+        }
+
+        // Field writes allowed on non-final fields, denied on final fields
+        fullController.checkFieldWrite(FieldTarget::class.java, FieldTarget::class.java.getField("mutableValue"))
+        fullController.checkFieldWrite(FieldTarget::class.java, FieldTarget::class.java.getField("mutableStatic"))
+        assertAccessDenied {
+            fullController.checkFieldWrite(FieldTarget::class.java, FieldTarget::class.java.getField("finalValue"))
+        }
+        assertAccessDenied {
+            fullController.checkFieldWrite(FieldTarget::class.java, FieldTarget::class.java.getField("finalStatic"))
+        }
+    }
+
+    @Test
+    fun strictMode_allowlistedPackagesAndClasses_passValidation() {
+        val accessController = AccessController(ReflectionPolicy.strict())
+        val classResolver = ClassResolver(accessController)
+
         accessController.checkClassName("android.hardware.SensorManager")
         accessController.checkClassName("android.os.Build")
         accessController.checkClassName("android.os.Build\$VERSION")
@@ -31,7 +98,10 @@ class AccessControllerTest {
     }
 
     @Test
-    fun denylistedClassesAndPackages_failWithAccessDenied() {
+    fun strictMode_denylistedClassesAndPackages_failWithAccessDenied() {
+        val accessController = AccessController(ReflectionPolicy.strict())
+        val classResolver = ClassResolver(accessController)
+
         val deniedNames = listOf(
             "java.lang.Runtime",
             "java.lang.ProcessBuilder",
@@ -63,7 +133,8 @@ class AccessControllerTest {
     }
 
     @Test
-    fun systemAndClassDangerousMethods_failWithAccessDenied_whileSafeMethodsPass() {
+    fun strictMode_systemAndClassDangerousMethods_failWithAccessDenied_whileSafeMethodsPass() {
+        val accessController = AccessController(ReflectionPolicy.strict())
         val systemClass = System::class.java
         assertAccessDenied {
             accessController.checkMethod(
@@ -128,7 +199,8 @@ class AccessControllerTest {
     }
 
     @Test
-    fun systemServicesAndCustomPolicy_areEnforcedAccurately() {
+    fun strictMode_systemServicesAndCustomPolicy_areEnforcedAccurately() {
+        val accessController = AccessController(ReflectionPolicy.strict())
         accessController.checkSystemService("sensor")
         accessController.checkSystemService("clipboard")
         accessController.checkSystemService("battery")
@@ -137,7 +209,7 @@ class AccessControllerTest {
         assertAccessDenied { accessController.checkSystemService("package") }
         assertAccessDenied { accessController.checkSystemService("") }
 
-        val customPolicy = ReflectionPolicy(
+        val customPolicy = ReflectionPolicy.strict().copy(
             allowedPackagePrefixes = emptySet(),
             allowedClasses = setOf("java.lang.String"),
             allowedSystemServices = setOf("custom_svc"),

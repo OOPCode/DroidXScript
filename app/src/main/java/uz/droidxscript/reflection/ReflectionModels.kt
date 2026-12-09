@@ -50,9 +50,25 @@ data class NativeHandleDescriptor(
     companion object {
         const val HANDLE_KEY = "__droidxHandle"
         const val CLASS_NAME_KEY = "className"
+        const val CALLBACK_ID_KEY = "callbackId"
         const val TYPE_HINT_KEY = "__type"
         const val TYPE_VALUE_KEY = "value"
+        const val BASE64_KEY = "base64"
     }
+}
+
+/**
+ * JSON-serializable descriptor for a registered callback/listener native handle.
+ */
+data class CallbackHandleDescriptor(
+    val handleId: String,
+    val className: String,
+    val callbackId: String,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put(NativeHandleDescriptor.HANDLE_KEY, handleId)
+        .put(NativeHandleDescriptor.CLASS_NAME_KEY, className)
+        .put(NativeHandleDescriptor.CALLBACK_ID_KEY, callbackId)
 }
 
 /**
