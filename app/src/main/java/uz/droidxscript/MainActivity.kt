@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModelProvider
 import uz.droidxscript.ui.MainScreen
 import uz.droidxscript.ui.MainViewModel
+import uz.droidxscript.ui.ScriptUiDialogHost
 import uz.droidxscript.ui.theme.DroidXScriptTheme
 
 class MainActivity : ComponentActivity() {
@@ -44,6 +45,7 @@ class MainActivity : ComponentActivity() {
                     val dialogState by mainViewModel.dialogState.collectAsState()
                     val runtimeSnapshot by mainViewModel.runtimeSnapshot.collectAsState()
                     val consoleEntries by mainViewModel.consoleEntries.collectAsState()
+                    val scriptUiDialog by app.uiCoordinator.activeDialog.collectAsState()
 
                     MainScreen(
                         code = code,
@@ -66,6 +68,13 @@ class MainActivity : ComponentActivity() {
                         onConfirmRenameScript = mainViewModel::renameActiveScript,
                         onConfirmDeleteScript = mainViewModel::deleteActiveScript,
                     )
+
+                    ScriptUiDialogHost(
+                        dialog = scriptUiDialog,
+                        onAlertOk = app.uiCoordinator::submitAlertOk,
+                        onConfirmResult = app.uiCoordinator::submitConfirm,
+                        onPromptResult = app.uiCoordinator::submitPrompt,
+                    )
                 }
             }
         }
@@ -80,6 +89,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         val app = application as MainApplication
+        app.uiCoordinator.detachActivity(isChangingConfigurations = isChangingConfigurations)
         app.permissionCoordinator.detach(this, isChangingConfigurations = isChangingConfigurations)
         app.activityProvider.detach(this)
         super.onDestroy()

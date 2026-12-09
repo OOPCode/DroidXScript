@@ -22,6 +22,9 @@ import uz.droidxscript.runtime.RuntimeStatus
 import uz.droidxscript.scripts.ScriptRepository
 import uz.droidxscript.storage.ScriptStorageStore
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 
 /**
  * End-to-end instrumentation tests running against the real AndroidX JavaScriptEngine sandbox
@@ -852,6 +855,383 @@ class RuntimeIntegrationTest {
         assertEquals(65, json.getInt("firstByte")) // 'A'
         assertEquals(1, json.getInt("cbCalls"))
         assertTrue(json.getBoolean("releasedByStringId"))
+    }
+
+    @Test
+    fun test20_timersSleepSetTimeoutSetIntervalAndStopCancellation() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              const t0 = (await droidx.time.now()).monotonicMs;
+              await droidx.time.sleep(25);
+              const t1 = (await droidx.time.now()).monotonicMs;
+
+              let timeoutFired = 0;
+              await new Promise((resolve) => {
+                setTimeout((a, b) => {
+                  timeoutFired = a + b;
+                  resolve();
+                }, 20, 4, 5);
+              });
+
+              let cancelledFired = false;
+              const cancelledId = setTimeout(() => {
+                cancelledFired = true;
+              }, 30);
+              clearTimeout(cancelledId);
+
+              let ticks = 0;
+              await new Promise((resolve) => {
+                const iv = setInterval(() => {
+                  ticks++;
+                  if (ticks >= 2) {
+                    clearInterval(iv);
+                    resolve();
+                  }
+                }, 15);
+              });
+
+              await droidx.time.sleep(45);
+              return {
+                sleptMs: t1 - t0,
+                timeoutFired,
+                cancelledFired,
+                ticks
+              };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertTrue(json.getLong("sleptMs") >= 15L)
+        assertEquals(9, json.getInt("timeoutFired"))
+        assertFalse(json.getBoolean("cancelledFired"))
+        assertEquals(2, json.getInt("ticks"))
+
+        // Verify stopExecution() cancels an in-flight droidx.time.sleep(30000) cleanly
+        val caps = runtimeManager.snapshot.value.capabilities
+        if (caps.isolateTermination) {
+            val job = launch {
+                runtimeManager.executeScript("droidx.time.sleep(30000);")
+            }
+            var waited = 0L
+            while (runtimeManager.snapshot.value.status != RuntimeStatus.EXECUTING && waited < 2000L) {
+                delay(20)
+                waited += 20
+            }
+            assertEquals(RuntimeStatus.EXECUTING, runtimeManager.snapshot.value.status)
+            runtimeManager.stopExecution()
+            job.join()
+            assertEquals(RuntimeStatus.READY, runtimeManager.snapshot.value.status)
+        }
+    }
+
+    @Test
+    fun test21_httpFetchAgainstLocalLoopbackServer() = runBlocking {
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    socket.use { s ->
+                        val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val requestLine = reader.readLine() ?: return@use
+                        var contentLength = 0
+                        while (true) {
+                            val hdr = reader.readLine() ?: break
+                            if (hdr.isEmpty()) break
+                            if (hdr.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLength = hdr.substringAfter(":").trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        val reqBody = if (contentLength > 0) {
+                            val buf = CharArray(contentLength)
+                            var read = 0
+                            while (read < contentLength) {
+                                val r = reader.read(buf, read, contentLength - read)
+                                if (r < 0) break
+                                read += r
+                            }
+                            String(buf, 0, read)
+                        } else {
+                            ""
+                        }
+                        val jsonResp = JSONObject()
+                            .put("method", requestLine.substringBefore(" "))
+                            .put("echo", reqBody)
+                            .toString()
+                        val bytes = jsonResp.toByteArray(Charsets.UTF_8)
+                        val out = s.getOutputStream()
+                        out.write(
+                            ("HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: application/json\r\n" +
+                                "Content-Length: ${bytes.size}\r\n" +
+                                "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+                        )
+                        out.write(bytes)
+                        out.flush()
+                    }
+                }
+            } catch (_: Throwable) {
+                // Server closed
+            }
+        }
+
+        try {
+            val result = runtimeManager.executeScript(
+                """
+                (async () => {
+                  const getRes = await droidx.http.get("http://127.0.0.1:$port/ping");
+                  const getData = getRes.json();
+
+                  const postRes = await droidx.http.post("http://127.0.0.1:$port/submit", { msg: "ok", n: 7 });
+                  const postData = postRes.json();
+
+                  let fileErrCode = null;
+                  try {
+                    await droidx.http.get("file:///etc/hosts");
+                  } catch (err) {
+                    fileErrCode = err.code;
+                  }
+
+                  return {
+                    getStatus: getRes.status,
+                    getOk: getRes.ok,
+                    getMethod: getData.method,
+                    postMethod: postData.method,
+                    postEcho: JSON.parse(postData.echo),
+                    fileErrCode
+                  };
+                })();
+                """.trimIndent()
+            )
+
+            assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+            val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+            assertEquals(200, json.getInt("getStatus"))
+            assertTrue(json.getBoolean("getOk"))
+            assertEquals("GET", json.getString("getMethod"))
+            assertEquals("POST", json.getString("postMethod"))
+            assertEquals("ok", json.getJSONObject("postEcho").getString("msg"))
+            assertEquals(7, json.getJSONObject("postEcho").getInt("n"))
+            assertEquals("INVALID_ARGS", json.getString("fileErrCode"))
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1000)
+        }
+    }
+
+    @Test
+    fun test22_fsWorkspaceCrudBase64AndPathTraversalGuard() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              await droidx.fs.mkdir("it_dir");
+              await droidx.fs.writeText("it_dir/note.txt", "Alpha");
+              await droidx.fs.appendText("it_dir/note.txt", "-Beta");
+              const text = await droidx.fs.readText("it_dir/note.txt");
+              await droidx.fs.copy("it_dir/note.txt", "it_dir/copy.txt");
+              await droidx.fs.move("it_dir/copy.txt", "it_dir/moved.txt");
+              const list = await droidx.fs.list("it_dir");
+              const st = await droidx.fs.stat("it_dir/moved.txt");
+
+              await droidx.fs.writeBase64("it_dir/bin.dat", "AQID");
+              const b64 = await droidx.fs.readBase64("it_dir/bin.dat");
+
+              let escapeCode = null;
+              try {
+                await droidx.fs.readText("../scripts/main.js");
+              } catch (err) {
+                escapeCode = err.code;
+              }
+
+              const removed = await droidx.fs.remove("it_dir", true);
+              const existsAfter = await droidx.fs.exists("it_dir");
+
+              return {
+                text,
+                names: list.map((e) => e.name),
+                isFile: st.isFile,
+                sizeBytes: st.sizeBytes,
+                b64,
+                escapeCode,
+                removed,
+                existsAfter
+              };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertEquals("Alpha-Beta", json.getString("text"))
+        assertTrue(json.getBoolean("isFile"))
+        assertEquals(10, json.getInt("sizeBytes"))
+        assertEquals("AQID", json.getString("b64"))
+        assertEquals("ACCESS_DENIED", json.getString("escapeCode"))
+        assertTrue(json.getBoolean("removed"))
+        assertFalse(json.getBoolean("existsAfter"))
+    }
+
+    @Test
+    fun test23_cryptoWebUtilitiesClipboardAndAndroidUsing() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              const sha = await droidx.crypto.sha256("abc");
+              const hmac = await droidx.crypto.hmacSha256("Jefe", "what do ya want for nothing?");
+              const uuid = await droidx.crypto.randomUUID();
+              const enc = new TextEncoder().encode("DroidX!");
+              const dec = new TextDecoder().decode(enc);
+              const b64 = btoa("DroidX");
+              const unb64 = atob(b64);
+              const params = new URLSearchParams({ a: "1", b: "two words" });
+
+              await droidx.clipboard.setText("droidx-clip-ok");
+
+              let trackedHandle = null;
+              const uriHost = await droidx.android.using(async (scope) => {
+                const Uri = droidx.android.class("android.net.Uri");
+                const uri = scope.track(await Uri.parse("https://droidx.uz/test"));
+                trackedHandle = uri.${'$'}handle;
+                return await uri.getHost();
+              });
+
+              let postUsingCode = null;
+              try {
+                await droidx.android.invoke(trackedHandle, "getHost", []);
+              } catch (err) {
+                postUsingCode = err.code;
+              }
+
+              return {
+                sha,
+                hmac,
+                uuidLen: uuid.length,
+                dec,
+                b64,
+                unb64,
+                queryStr: params.toString(),
+                uriHost,
+                postUsingCode
+              };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", json.getString("sha"))
+        assertEquals("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", json.getString("hmac"))
+        assertEquals(36, json.getInt("uuidLen"))
+        assertEquals("DroidX!", json.getString("dec"))
+        assertEquals("RHJvaWRY", json.getString("b64"))
+        assertEquals("DroidX", json.getString("unb64"))
+        assertEquals("a=1&b=two%20words", json.getString("queryStr"))
+        assertEquals("droidx.uz", json.getString("uriHost"))
+        assertEquals("HANDLE_NOT_FOUND", json.getString("postUsingCode"))
+    }
+
+    @Test
+    fun test24_phase3EdgeCasesHttpEmpty404JsonFsTmpAndWebUtilities() = runBlocking {
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    socket.use { s ->
+                        val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val requestLine = reader.readLine() ?: return@use
+                        val path = requestLine.split(" ").getOrElse(1) { "/" }
+                        while (true) {
+                            val hdr = reader.readLine() ?: break
+                            if (hdr.isEmpty()) break
+                        }
+                        val (statusLine, bytes) = when (path) {
+                            "/empty404" -> "404 Not Found" to ByteArray(0)
+                            "/json" -> "200 OK" to """{"ok":true,"n":42}""".toByteArray(Charsets.UTF_8)
+                            else -> "200 OK" to ByteArray(0)
+                        }
+                        val out = s.getOutputStream()
+                        out.write(
+                            ("HTTP/1.1 $statusLine\r\n" +
+                                "Content-Type: application/json\r\n" +
+                                "Content-Length: ${bytes.size}\r\n" +
+                                "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+                        )
+                        out.write(bytes)
+                        out.flush()
+                    }
+                }
+            } catch (_: Throwable) {
+                // Server closed
+            }
+        }
+
+        try {
+            val result = runtimeManager.executeScript(
+                """
+                (async () => {
+                  const empty404 = await droidx.http.get("http://127.0.0.1:$port/empty404");
+                  const jsonRes = await droidx.http.get("http://127.0.0.1:$port/json", { responseType: "json" });
+
+                  await droidx.fs.writeText("cache.tmp", "tmp-ok");
+                  const rootExists = await droidx.fs.exists("");
+                  const rootStat = await droidx.fs.stat("");
+                  const listed = await droidx.fs.list("");
+                  const hasTmp = listed.some((e) => e.name === "cache.tmp");
+                  await droidx.fs.remove("cache.tmp");
+
+                  // UTF-8 boundary safe encodeInto ("A" = 1B, "🚀" = 4B -> buf[4] fits only "A")
+                  const buf = new Uint8Array(4);
+                  const encRes = new TextEncoder().encodeInto("A\uD83D\uDE80B", buf);
+
+                  // Malformed percent encoding in URLSearchParams does not crash
+                  const badParams = new URLSearchParams("a=%ZZ&b=ok");
+
+                  // Zero-delay burst timers
+                  let zeroCount = 0;
+                  for (let i = 0; i < 6; i++) {
+                    await new Promise((r) => setTimeout(() => { zeroCount++; r(); }, 0));
+                  }
+
+                  return {
+                    empty404Status: empty404.status,
+                    empty404Body: empty404.body,
+                    jsonDataN: jsonRes.data ? jsonRes.data.n : null,
+                    rootExists,
+                    rootIsDir: rootStat.isDirectory,
+                    hasTmp,
+                    encRead: encRes.read,
+                    encWritten: encRes.written,
+                    badParamA: badParams.get("a"),
+                    badParamB: badParams.get("b"),
+                    zeroCount
+                  };
+                })();
+                """.trimIndent()
+            )
+
+            assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+            val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+            assertEquals(404, json.getInt("empty404Status"))
+            assertEquals("", json.getString("empty404Body"))
+            assertEquals(42, json.getInt("jsonDataN"))
+            assertTrue(json.getBoolean("rootExists"))
+            assertTrue(json.getBoolean("rootIsDir"))
+            assertTrue(json.getBoolean("hasTmp"))
+            assertEquals(1, json.getInt("encRead"))
+            assertEquals(1, json.getInt("encWritten"))
+            assertEquals("%ZZ", json.getString("badParamA"))
+            assertEquals("ok", json.getString("badParamB"))
+            assertEquals(6, json.getInt("zeroCount"))
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1000)
+        }
     }
 
     private suspend fun awaitConsoleEntry(

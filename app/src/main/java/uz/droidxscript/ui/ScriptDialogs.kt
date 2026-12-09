@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import uz.droidxscript.platform.ScriptUiDialog
 import uz.droidxscript.scripts.ScriptMetadata
 
 /**
@@ -186,4 +187,75 @@ private fun DeleteScriptDialog(
             }
         },
     )
+}
+
+@Composable
+fun ScriptUiDialogHost(
+    dialog: ScriptUiDialog?,
+    onAlertOk: (String) -> Unit,
+    onConfirmResult: (String, Boolean) -> Unit,
+    onPromptResult: (String, String?) -> Unit,
+) {
+    when (dialog) {
+        null -> Unit
+        is ScriptUiDialog.Alert -> {
+            AlertDialog(
+                onDismissRequest = { onAlertOk(dialog.id) },
+                title = { Text(dialog.title) },
+                text = { Text(dialog.message) },
+                confirmButton = {
+                    TextButton(onClick = { onAlertOk(dialog.id) }) {
+                        Text("OK")
+                    }
+                },
+            )
+        }
+        is ScriptUiDialog.Confirm -> {
+            AlertDialog(
+                onDismissRequest = { onConfirmResult(dialog.id, false) },
+                title = { Text(dialog.title) },
+                text = { Text(dialog.message) },
+                confirmButton = {
+                    TextButton(onClick = { onConfirmResult(dialog.id, true) }) {
+                        Text("OK")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { onConfirmResult(dialog.id, false) }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+        is ScriptUiDialog.Prompt -> {
+            var input by remember(dialog.id) { mutableStateOf(dialog.defaultValue) }
+            AlertDialog(
+                onDismissRequest = { onPromptResult(dialog.id, null) },
+                title = { Text(dialog.title) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (dialog.message.isNotEmpty()) {
+                            Text(dialog.message)
+                        }
+                        OutlinedTextField(
+                            value = input,
+                            onValueChange = { input = it },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { onPromptResult(dialog.id, input) }) {
+                        Text("OK")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { onPromptResult(dialog.id, null) }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+    }
 }

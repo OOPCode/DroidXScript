@@ -22,16 +22,24 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import uz.droidxscript.bridge.BridgeDispatcher
+import uz.droidxscript.bridge.ClipboardBridgeModule
+import uz.droidxscript.bridge.CryptoBridgeModule
 import uz.droidxscript.bridge.DeviceApiHandler
 import uz.droidxscript.bridge.DeviceBridgeModule
 import uz.droidxscript.bridge.DroidXBridge
+import uz.droidxscript.bridge.FsBridgeModule
+import uz.droidxscript.bridge.HttpBridgeModule
 import uz.droidxscript.bridge.PermissionBridgeModule
 import uz.droidxscript.bridge.ReflectionBridgeModule
 import uz.droidxscript.bridge.StorageBridgeModule
+import uz.droidxscript.bridge.TimerBridgeModule
+import uz.droidxscript.bridge.UiBridgeModule
 import uz.droidxscript.platform.PermissionCoordinator
+import uz.droidxscript.platform.UiCoordinator
 import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.scripts.ScriptRepository
 import uz.droidxscript.storage.ScriptStorageStore
+import uz.droidxscript.storage.WorkspaceFileStore
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -44,6 +52,9 @@ class RuntimeManager(
     context: Context,
     deviceApiHandler: DeviceApiHandler = DeviceApiHandler(),
     storageStore: ScriptStorageStore = ScriptStorageStore(context.applicationContext.filesDir),
+    workspaceFileStore: WorkspaceFileStore = WorkspaceFileStore(context.applicationContext.filesDir),
+    private val timerManager: TimerManager = TimerManager(),
+    private val uiCoordinator: UiCoordinator = UiCoordinator(context.applicationContext),
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
     private val reflectionRuntime: ReflectionRuntime = ReflectionRuntime(context.applicationContext),
     permissionCoordinator: PermissionCoordinator = PermissionCoordinator(context.applicationContext),
@@ -55,6 +66,12 @@ class RuntimeManager(
             StorageBridgeModule(storageStore),
             ReflectionBridgeModule(reflectionRuntime),
             PermissionBridgeModule(permissionCoordinator),
+            TimerBridgeModule(timerManager),
+            HttpBridgeModule(),
+            FsBridgeModule(workspaceFileStore),
+            ClipboardBridgeModule(appContext),
+            UiBridgeModule(uiCoordinator),
+            CryptoBridgeModule(),
         )
     )
     private val runtimeExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -329,6 +346,7 @@ class RuntimeManager(
         activeExecutionGen.set(0L)
         closeIsolateAndBridgeInternal()
         closeSandboxInternal()
+        timerManager.shutdown()
         reflectionRuntime.shutdown()
         runtimeScope.cancel()
         runtimeExecutor.shutdownNow()
@@ -477,6 +495,8 @@ class RuntimeManager(
                 },
                 sessionId = sessionId,
                 onSessionClosed = { closedSessionId ->
+                    timerManager.releaseSession(closedSessionId)
+                    uiCoordinator.cancelSession(closedSessionId)
                     reflectionRuntime.releaseSession(closedSessionId)
                 },
             )
@@ -645,6 +665,8 @@ class RuntimeManager(
         }
 
         if (closingSessionId != null) {
+            runCatching { timerManager.releaseSession(closingSessionId) }
+            runCatching { uiCoordinator.cancelSession(closingSessionId) }
             try {
                 reflectionRuntime.releaseSession(closingSessionId)
             } catch (t: Throwable) {

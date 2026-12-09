@@ -3,10 +3,13 @@ package uz.droidxscript
 import android.app.Application
 import uz.droidxscript.platform.ActivityProvider
 import uz.droidxscript.platform.PermissionCoordinator
+import uz.droidxscript.platform.UiCoordinator
 import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.runtime.RuntimeManager
+import uz.droidxscript.runtime.TimerManager
 import uz.droidxscript.scripts.ScriptRepository
 import uz.droidxscript.storage.ScriptStorageStore
+import uz.droidxscript.storage.WorkspaceFileStore
 
 /**
  * Application entry point owning process-scoped runtime, reflection, platform delegates,
@@ -20,10 +23,19 @@ class MainApplication : Application() {
     lateinit var permissionCoordinator: PermissionCoordinator
         private set
 
+    lateinit var uiCoordinator: UiCoordinator
+        private set
+
     lateinit var scriptRepository: ScriptRepository
         private set
 
     lateinit var scriptStorageStore: ScriptStorageStore
+        private set
+
+    lateinit var workspaceFileStore: WorkspaceFileStore
+        private set
+
+    lateinit var timerManager: TimerManager
         private set
 
     lateinit var reflectionRuntime: ReflectionRuntime
@@ -36,8 +48,14 @@ class MainApplication : Application() {
         super.onCreate()
         activityProvider = ActivityProvider()
         permissionCoordinator = PermissionCoordinator(applicationContext)
+        uiCoordinator = UiCoordinator(
+            appContext = applicationContext,
+            hasForegroundActivity = { activityProvider.currentActivity() != null },
+        )
         scriptRepository = ScriptRepository(filesDir)
         scriptStorageStore = ScriptStorageStore(filesDir)
+        workspaceFileStore = WorkspaceFileStore(filesDir)
+        timerManager = TimerManager()
         reflectionRuntime = ReflectionRuntime(
             appContext = applicationContext,
             activityProvider = { activityProvider.currentActivity() },
@@ -45,6 +63,9 @@ class MainApplication : Application() {
         runtimeManager = RuntimeManager(
             context = applicationContext,
             storageStore = scriptStorageStore,
+            workspaceFileStore = workspaceFileStore,
+            timerManager = timerManager,
+            uiCoordinator = uiCoordinator,
             reflectionRuntime = reflectionRuntime,
             permissionCoordinator = permissionCoordinator,
         )

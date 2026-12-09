@@ -1,0 +1,260 @@
+package uz.droidxscript.bridge
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.Base64
+import kotlin.concurrent.thread
+
+class HttpBridgeModuleTest {
+
+    @Test
+    fun httpRequest_handlesGetPost404SizeLimitTimeoutAndInvalidSchemes() = runTest {
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    thread(isDaemon = true) {
+                        runCatching {
+                            socket.use { s ->
+                                val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
+                                val requestLine = reader.readLine() ?: return@use
+                                val parts = requestLine.split(" ")
+                                val method = parts.getOrElse(0) { "GET" }
+                                val path = parts.getOrElse(1) { "/" }
+                                var contentLength = 0
+                                var testHeader = ""
+                                while (true) {
+                                    val hdr = reader.readLine() ?: break
+                                    if (hdr.isEmpty()) break
+                                    if (hdr.startsWith("Content-Length:", ignoreCase = true)) {
+                                        contentLength = hdr.substringAfter(":").trim().toIntOrNull() ?: 0
+                                    } else if (hdr.startsWith("X-Test-Header:", ignoreCase = true)) {
+                                        testHeader = hdr.substringAfter(":").trim()
+                                    }
+                                }
+                                val reqBody = if (contentLength > 0) {
+                                    val buf = CharArray(contentLength)
+                                    var read = 0
+                                    while (read < contentLength) {
+                                        val r = reader.read(buf, read, contentLength - read)
+                                        if (r < 0) break
+                                        read += r
+                                    }
+                                    String(buf, 0, read)
+                                } else {
+                                    ""
+                                }
+
+                                val (statusLine, bodyBytes) = when (path) {
+                                    "/echo" -> "200 OK" to JSONObject()
+                                        .put("method", method)
+                                        .put("header", testHeader)
+                                        .put("body", reqBody)
+                                        .toString()
+                                        .toByteArray(Charsets.UTF_8)
+                                    "/missing" -> "404 Not Found" to "not found".toByteArray(Charsets.UTF_8)
+                                    "/empty404" -> "404 Not Found" to ByteArray(0)
+                                    "/large" -> "200 OK" to ByteArray(1024) { 'a'.code.toByte() }
+                                    "/slow" -> {
+                                        Thread.sleep(350)
+                                        "200 OK" to "late".toByteArray(Charsets.UTF_8)
+                                    }
+                                    "/hang" -> {
+                                        Thread.sleep(5000)
+                                        "200 OK" to "late".toByteArray(Charsets.UTF_8)
+                                    }
+                                    else -> "200 OK" to ByteArray(0)
+                                }
+
+                                val out = s.getOutputStream()
+                                out.write(
+                                    ("HTTP/1.1 $statusLine\r\n" +
+                                        "Content-Type: application/json\r\n" +
+                                        "Content-Length: ${bodyBytes.size}\r\n" +
+                                        "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+                                )
+                                out.write(bodyBytes)
+                                out.flush()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Server closed
+            }
+        }
+
+        try {
+            val module = HttpBridgeModule(maxRequestBytes = 512, maxResponseBytes = 512)
+            val dispatcher = BridgeDispatcher(listOf(module))
+            val ctx = BridgeContext("test", "s1")
+
+            // POST with headers & body
+            val postResp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "1",
+                        "http.request",
+                        JSONObject()
+                            .put("url", "http://127.0.0.1:$port/echo")
+                            .put("method", "POST")
+                            .put("headers", JSONObject().put("X-Test-Header", "droidx"))
+                            .put("body", """{"hello":"world"}"""),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue(postResp.getBoolean("success"))
+            val resObj = postResp.getJSONObject("result")
+            assertEquals(200, resObj.getInt("status"))
+            assertTrue(resObj.getBoolean("ok"))
+            val bodyJson = JSONObject(resObj.getString("body"))
+            assertEquals("POST", bodyJson.getString("method"))
+            assertEquals("droidx", bodyJson.getString("header"))
+            assertEquals("""{"hello":"world"}""", bodyJson.getString("body"))
+
+            // base64 responseType
+            val b64Resp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "2",
+                        "http.request",
+                        JSONObject()
+                            .put("url", "http://127.0.0.1:$port/missing")
+                            .put("responseType", "base64"),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue(b64Resp.getBoolean("success"))
+            assertEquals(404, b64Resp.getJSONObject("result").getInt("status"))
+            assertFalse(b64Resp.getJSONObject("result").getBoolean("ok"))
+            val decoded = Base64.getDecoder().decode(b64Resp.getJSONObject("result").getString("bodyBase64"))
+            assertEquals("not found", decoded.toString(Charsets.UTF_8))
+
+            // Oversized response rejected
+            val largeResp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "3",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$port/large"),
+                    ),
+                    ctx,
+                )
+            )
+            assertFalse(largeResp.getBoolean("success"))
+            assertEquals(BridgeErrorCode.RESOURCE_LIMIT_EXCEEDED.name, largeResp.getJSONObject("error").getString("code"))
+
+            // Timeout mapped to TIMEOUT
+            val slowResp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "4",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$port/slow").put("timeoutMs", 120),
+                    ),
+                    ctx,
+                )
+            )
+            assertFalse(slowResp.getBoolean("success"))
+            assertEquals(BridgeErrorCode.TIMEOUT.name, slowResp.getJSONObject("error").getString("code"))
+
+            // Disallowed scheme rejected
+            val fileResp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "5",
+                        "http.request",
+                        JSONObject().put("url", "file:///etc/passwd"),
+                    ),
+                    ctx,
+                )
+            )
+            assertFalse(fileResp.getBoolean("success"))
+            assertEquals(BridgeErrorCode.INVALID_ARGS.name, fileResp.getJSONObject("error").getString("code"))
+
+            // Empty-body 404 returns cleanly instead of throwing FileNotFoundException / NETWORK_ERROR
+            val empty404 = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "6",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$port/empty404"),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue("Expected empty 404 to succeed cleanly, got $empty404", empty404.getBoolean("success"))
+            assertEquals(404, empty404.getJSONObject("result").getInt("status"))
+            assertFalse(empty404.getJSONObject("result").getBoolean("ok"))
+            assertEquals("", empty404.getJSONObject("result").getString("body"))
+
+            // GET with body is rejected cleanly
+            val getWithBody = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "7",
+                        "http.request",
+                        JSONObject()
+                            .put("url", "http://127.0.0.1:$port/echo")
+                            .put("method", "GET")
+                            .put("body", "nope"),
+                    ),
+                    ctx,
+                )
+            )
+            assertFalse(getWithBody.getBoolean("success"))
+            assertEquals(BridgeErrorCode.INVALID_ARGS.name, getWithBody.getJSONObject("error").getString("code"))
+
+            // CRLF header injection is rejected
+            val crlfHeader = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "8",
+                        "http.request",
+                        JSONObject()
+                            .put("url", "http://127.0.0.1:$port/echo")
+                            .put("headers", JSONObject().put("X-Bad", "ok\r\nX-Injected: yes")),
+                    ),
+                    ctx,
+                )
+            )
+            assertFalse(crlfHeader.getBoolean("success"))
+            assertEquals(BridgeErrorCode.INVALID_ARGS.name, crlfHeader.getJSONObject("error").getString("code"))
+
+            // Coroutine cancellation interrupts a blocked HTTP request promptly
+            val startMs = System.currentTimeMillis()
+            val hangJob = async(Dispatchers.Default) {
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "9",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$port/hang").put("timeoutMs", 10_000),
+                    ),
+                    ctx,
+                )
+            }
+            withContext(Dispatchers.Default) { delay(80) }
+            hangJob.cancel()
+            hangJob.join()
+            val elapsedMs = System.currentTimeMillis() - startMs
+            assertTrue("Expected fast HTTP cancellation (<2500ms), took ${elapsedMs}ms", elapsedMs < 2500)
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1000)
+        }
+    }
+}
