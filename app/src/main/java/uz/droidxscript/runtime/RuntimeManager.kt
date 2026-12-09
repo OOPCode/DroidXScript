@@ -25,7 +25,9 @@ import uz.droidxscript.bridge.BridgeDispatcher
 import uz.droidxscript.bridge.DeviceApiHandler
 import uz.droidxscript.bridge.DeviceBridgeModule
 import uz.droidxscript.bridge.DroidXBridge
+import uz.droidxscript.bridge.ReflectionBridgeModule
 import uz.droidxscript.bridge.StorageBridgeModule
+import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.scripts.ScriptRepository
 import uz.droidxscript.storage.ScriptStorageStore
 import java.util.concurrent.ExecutorService
@@ -41,12 +43,14 @@ class RuntimeManager(
     deviceApiHandler: DeviceApiHandler = DeviceApiHandler(),
     storageStore: ScriptStorageStore = ScriptStorageStore(context.applicationContext.filesDir),
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
+    private val reflectionRuntime: ReflectionRuntime = ReflectionRuntime(context.applicationContext),
 ) {
     private val appContext = context.applicationContext
     private val bridgeDispatcher = BridgeDispatcher(
         listOf(
             DeviceBridgeModule(deviceApiHandler),
             StorageBridgeModule(storageStore),
+            ReflectionBridgeModule(reflectionRuntime),
         )
     )
     private val runtimeExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -69,6 +73,9 @@ class RuntimeManager(
 
     @Volatile
     private var activeBridge: DroidXBridge? = null
+
+    @Volatile
+    private var activeSessionId: String? = null
 
     private val _snapshot = MutableStateFlow(RuntimeSnapshot())
     val snapshot: StateFlow<RuntimeSnapshot> = _snapshot.asStateFlow()
@@ -318,6 +325,7 @@ class RuntimeManager(
         activeExecutionGen.set(0L)
         closeIsolateAndBridgeInternal()
         closeSandboxInternal()
+        reflectionRuntime.shutdown()
         runtimeScope.cancel()
         runtimeExecutor.shutdownNow()
         updateSnapshot(
@@ -428,6 +436,9 @@ class RuntimeManager(
     ) {
         closeIsolateAndBridgeInternal()
         val gen = isolateGeneration.incrementAndGet()
+        val sessionId = "$scriptId#$gen"
+        activeSessionId = sessionId
+        reflectionRuntime.beginSession(sessionId)
 
         val params = IsolateStartupParameters()
         if (connectedSandbox.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_MAX_HEAP_SIZE)) {
@@ -459,6 +470,10 @@ class RuntimeManager(
                     if (gen == isolateGeneration.get()) {
                         appendConsole(ConsoleLevel.WARN, "[Bridge] $warning")
                     }
+                },
+                sessionId = sessionId,
+                onSessionClosed = { closedSessionId ->
+                    reflectionRuntime.releaseSession(closedSessionId)
                 },
             )
             try {
@@ -614,12 +629,23 @@ class RuntimeManager(
     }
 
     private fun closeIsolateAndBridgeInternal() {
+        val closingSessionId = activeSessionId
+        activeSessionId = null
+
         try {
             activeBridge?.close()
         } catch (t: Throwable) {
             Log.w(TAG, "Failed closing bridge", t)
         } finally {
             activeBridge = null
+        }
+
+        if (closingSessionId != null) {
+            try {
+                reflectionRuntime.releaseSession(closingSessionId)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed releasing reflection session '$closingSessionId'", t)
+            }
         }
 
         try {

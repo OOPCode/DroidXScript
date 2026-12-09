@@ -2,6 +2,8 @@
 
 ## Phase 1 — Core Runtime MVP
 
+> **Note:** This document is the historical Phase 1 MVP specification. Scope restrictions below (including deferring reflection-based Android API access) apply specifically to the Phase 1 MVP foundation; see [AGENTS.md](../AGENTS.md) for current platform-level architecture and security rules.
+
 You are an experienced Android/Kotlin engineer.
 
 Your task is to build the first functional version of **DroidXScript**, a general-purpose JavaScript scripting platform for Android.
@@ -123,7 +125,7 @@ This is one of the most important parts of Phase 1.
 
 Implement a message-based communication layer using AndroidX MessagePort.
 
-Do not use addJavascriptInterface, reflection-based access, or direct exposure of Kotlin/Java objects.
+Do not use addJavascriptInterface, reflection-based access, or direct exposure of Kotlin/Java objects in Phase 1.
 
 Use a JSON-based RPC protocol.
 
@@ -341,7 +343,7 @@ Even in the MVP:
 
 - Never expose arbitrary Android objects to JavaScript.
 - Use explicit bridge methods.
-- Do not expose reflection.
+- Do not expose reflection in Phase 1.
 - Do not grant unrestricted filesystem access.
 - Do not execute JavaScript on the Android main thread.
 - Handle sandbox crashes.

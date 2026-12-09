@@ -12,6 +12,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.Closeable
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -24,11 +25,14 @@ class DroidXBridge(
     private val dispatcher: BridgeDispatcher,
     private val onConsoleEvent: (level: String, message: String) -> Unit,
     private val onBridgeWarning: (String) -> Unit,
+    val sessionId: String = "$scriptId#${UUID.randomUUID()}",
+    private val onSessionClosed: (String) -> Unit = {},
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
     private val bridgeContext = BridgeContext(
         scriptId = scriptId,
+        sessionId = sessionId,
         isCancelled = { closed.get() },
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -92,8 +96,17 @@ class DroidXBridge(
                 is InboundBridgeMessage.Request -> {
                     scope.launch {
                         if (closed.get()) return@launch
-                        val responseJson = dispatcher.dispatch(msg, bridgeContext)
+                        val rawResponse = dispatcher.dispatch(msg, bridgeContext)
                         if (!closed.get()) {
+                            val responseJson = if (rawResponse.toByteArray(Charsets.UTF_8).size > BridgeProtocol.MAX_MESSAGE_BYTES) {
+                                BridgeProtocol.buildErrorResponse(
+                                    id = msg.id,
+                                    code = BridgeErrorCode.RESOURCE_LIMIT_EXCEEDED,
+                                    message = "Bridge response exceeds maximum allowed size (${BridgeProtocol.MAX_MESSAGE_BYTES} bytes)",
+                                )
+                            } else {
+                                rawResponse
+                            }
                             postString(responseJson)
                         }
                     }
@@ -122,6 +135,11 @@ class DroidXBridge(
         } finally {
             messagePort = null
             executor.shutdownNow()
+            try {
+                onSessionClosed(sessionId)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Error releasing session on bridge close", t)
+            }
         }
     }
 

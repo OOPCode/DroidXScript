@@ -1,0 +1,159 @@
+package uz.droidxscript.reflection
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.URLClassLoader
+
+class AccessControllerTest {
+
+    private val accessController = AccessController()
+    private val classResolver = ClassResolver(accessController)
+
+    private class CustomTestClassLoader : ClassLoader()
+
+    @Test
+    fun allowlistedPackagesAndClasses_passValidation() {
+        accessController.checkClassName("android.hardware.SensorManager")
+        accessController.checkClassName("android.os.Build")
+        accessController.checkClassName("android.os.Build\$VERSION")
+        accessController.checkClassName("android.net.Uri")
+        accessController.checkClassName("android.net.Uri\$StringUri")
+        accessController.checkClassName("android.content.Context")
+        accessController.checkClassName("java.lang.Math")
+        accessController.checkClassName("java.util.ArrayList")
+        accessController.checkClassName("java.time.Instant")
+
+        assertEquals(Math::class.java, classResolver.resolve("java.lang.Math"))
+        assertEquals(java.util.ArrayList::class.java, classResolver.resolve("java.util.ArrayList"))
+        assertEquals(java.lang.Integer.TYPE, classResolver.resolve("int"))
+        assertEquals(IntArray::class.java, classResolver.resolve("int[]"))
+    }
+
+    @Test
+    fun denylistedClassesAndPackages_failWithAccessDenied() {
+        val deniedNames = listOf(
+            "java.lang.Runtime",
+            "java.lang.ProcessBuilder",
+            "java.lang.Process",
+            "java.lang.ClassLoader",
+            "dalvik.system.DexClassLoader",
+            "dalvik.system.PathClassLoader",
+            "java.lang.reflect.Method",
+            "java.lang.reflect.Field",
+            "java.lang.reflect.Proxy",
+            "[Ljava.lang.Runtime;",
+            "java.lang.Runtime[]",
+            "java.lang.Thread",
+            "java.util.concurrent.Executors",
+            "android.os.Process",
+            "android.os.Binder",
+            "android.os.SystemProperties",
+            "java.io.File",
+        )
+
+        for (name in deniedNames) {
+            val err = assertAccessDenied { classResolver.resolve(name) }
+            assertEquals("Expected ACCESS_DENIED for $name", ReflectionErrorCode.ACCESS_DENIED, err.code)
+        }
+
+        // Subclasses of ClassLoader (even loaded already) must also be rejected
+        assertAccessDenied { accessController.checkLoadedClass(URLClassLoader::class.java) }
+        assertAccessDenied { accessController.checkLoadedClass(CustomTestClassLoader::class.java) }
+    }
+
+    @Test
+    fun systemAndClassDangerousMethods_failWithAccessDenied_whileSafeMethodsPass() {
+        val systemClass = System::class.java
+        assertAccessDenied {
+            accessController.checkMethod(
+                systemClass,
+                systemClass.getMethod("exit", Int::class.javaPrimitiveType),
+            )
+        }
+        assertAccessDenied {
+            accessController.checkMethod(
+                systemClass,
+                systemClass.getMethod("load", String::class.java),
+            )
+        }
+        assertAccessDenied {
+            accessController.checkMethod(
+                systemClass,
+                systemClass.getMethod("loadLibrary", String::class.java),
+            )
+        }
+        assertAccessDenied {
+            accessController.checkMethod(
+                systemClass,
+                systemClass.getMethod("setProperty", String::class.java, String::class.java),
+            )
+        }
+        assertAccessDenied {
+            accessController.checkMethod(
+                systemClass,
+                systemClass.getMethod("setSecurityManager", SecurityManager::class.java),
+            )
+        }
+
+        // Safe System method passes
+        accessController.checkMethod(systemClass, systemClass.getMethod("currentTimeMillis"))
+
+        val classClass = Class::class.java
+        assertAccessDenied {
+            accessController.checkMethod(classClass, classClass.getMethod("forName", String::class.java))
+        }
+        val classArrayType = emptyArray<Class<*>>().javaClass
+        assertAccessDenied {
+            accessController.checkMethod(classClass, classClass.getMethod("getMethod", String::class.java, classArrayType))
+        }
+        assertAccessDenied {
+            accessController.checkMethod(classClass, classClass.getMethod("getDeclaredMethod", String::class.java, classArrayType))
+        }
+        assertAccessDenied {
+            accessController.checkMethod(classClass, classClass.getMethod("getField", String::class.java))
+        }
+        assertAccessDenied {
+            accessController.checkMethod(classClass, classClass.getMethod("getDeclaredField", String::class.java))
+        }
+        assertAccessDenied {
+            accessController.checkMethod(classClass, classClass.getMethod("getClassLoader"))
+        }
+        assertAccessDenied {
+            accessController.checkMethod(classClass, classClass.getMethod("newInstance"))
+        }
+
+        // Safe Class metadata method passes
+        accessController.checkMethod(classClass, classClass.getMethod("getName"))
+    }
+
+    @Test
+    fun systemServicesAndCustomPolicy_areEnforcedAccurately() {
+        accessController.checkSystemService("sensor")
+        accessController.checkSystemService("clipboard")
+        accessController.checkSystemService("battery")
+
+        assertAccessDenied { accessController.checkSystemService("activity") }
+        assertAccessDenied { accessController.checkSystemService("package") }
+        assertAccessDenied { accessController.checkSystemService("") }
+
+        val customPolicy = ReflectionPolicy(
+            allowedPackagePrefixes = emptySet(),
+            allowedClasses = setOf("java.lang.String"),
+            allowedSystemServices = setOf("custom_svc"),
+        )
+        val customController = AccessController(customPolicy)
+        customController.checkClassName("java.lang.String")
+        customController.checkSystemService("custom_svc")
+        assertAccessDenied { customController.checkClassName("java.lang.Math") }
+        assertAccessDenied { customController.checkSystemService("sensor") }
+    }
+
+    private inline fun assertAccessDenied(block: () -> Unit): ReflectionException {
+        val caught = runCatching(block).exceptionOrNull()
+        assertTrue("Expected ReflectionException(ACCESS_DENIED), got $caught", caught is ReflectionException)
+        val re = caught as ReflectionException
+        assertEquals(ReflectionErrorCode.ACCESS_DENIED, re.code)
+        return re
+    }
+}

@@ -1,12 +1,13 @@
 package uz.droidxscript
 
 import android.app.Application
+import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.runtime.RuntimeManager
 import uz.droidxscript.scripts.ScriptRepository
 import uz.droidxscript.storage.ScriptStorageStore
 
 /**
- * Application entry point owning process-scoped runtime, workspace, and per-script storage singletons.
+ * Application entry point owning process-scoped runtime, reflection, workspace, and per-script storage singletons.
  */
 class MainApplication : Application() {
 
@@ -16,6 +17,9 @@ class MainApplication : Application() {
     lateinit var scriptStorageStore: ScriptStorageStore
         private set
 
+    lateinit var reflectionRuntime: ReflectionRuntime
+        private set
+
     lateinit var runtimeManager: RuntimeManager
         private set
 
@@ -23,9 +27,11 @@ class MainApplication : Application() {
         super.onCreate()
         scriptRepository = ScriptRepository(filesDir)
         scriptStorageStore = ScriptStorageStore(filesDir)
+        reflectionRuntime = ReflectionRuntime(applicationContext)
         runtimeManager = RuntimeManager(
             context = applicationContext,
             storageStore = scriptStorageStore,
+            reflectionRuntime = reflectionRuntime,
         )
     }
 

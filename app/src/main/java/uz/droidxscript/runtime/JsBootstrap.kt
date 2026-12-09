@@ -215,11 +215,325 @@ object JsBootstrap {
                 })
             });
 
+            function createHandleProxy(handleId, className) {
+                const target = Object.freeze({
+                    __droidxHandle: handleId,
+                    className: className
+                });
+                const proxy = new Proxy(target, {
+                    get: (t, prop) => {
+                        if (prop === Symbol.toStringTag) {
+                            return "[DroidXHandle " + t.className + "]";
+                        }
+                        if (typeof prop === "symbol") {
+                            return undefined;
+                        }
+                        if (prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON") {
+                            return undefined;
+                        }
+                        if (prop === "constructor" || prop === "__proto__") {
+                            return undefined;
+                        }
+                        if (prop === "__droidxHandle" || prop === "${'$'}handle") {
+                            return t.__droidxHandle;
+                        }
+                        if (prop === "className" || prop === "${'$'}className") {
+                            return t.className;
+                        }
+                        if (prop === "${'$'}release") {
+                            return () => invoke("android.release", { handle: t.__droidxHandle })
+                                .then((res) => !!(res && res.released));
+                        }
+                        if (prop === "${'$'}get") {
+                            return (fieldName) => {
+                                if (typeof fieldName !== "string" || fieldName.length === 0) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Field name must be a non-empty string.")
+                                    );
+                                }
+                                return invoke("android.getField", {
+                                    handle: t.__droidxHandle,
+                                    field: fieldName
+                                }).then(unwrapAndroidResult);
+                            };
+                        }
+                        if (prop === "${'$'}describe") {
+                            return () => invoke("android.describe", { handle: t.__droidxHandle });
+                        }
+                        if (prop === "${'$'}invoke") {
+                            return (methodName, args = [], options = undefined) => {
+                                if (typeof methodName !== "string" || methodName.length === 0) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Method name must be a non-empty string.")
+                                    );
+                                }
+                                if (!Array.isArray(args)) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Invocation args must be an array.")
+                                    );
+                                }
+                                return invoke("android.invoke", {
+                                    handle: t.__droidxHandle,
+                                    method: methodName,
+                                    args: args,
+                                    mainThread: !!(options && options.mainThread)
+                                }).then(unwrapAndroidResult);
+                            };
+                        }
+                        return (...args) => invoke("android.invoke", {
+                            handle: t.__droidxHandle,
+                            method: String(prop),
+                            args: args
+                        }).then(unwrapAndroidResult);
+                    }
+                });
+                handleProxies.add(proxy);
+                return proxy;
+            }
+
+            function createClassProxy(className) {
+                if (typeof className !== "string" || !className.trim()) {
+                    throw createBridgeError("INVALID_ARGS", "Class name must be a non-empty string.");
+                }
+                const normalizedClass = className.trim();
+                const target = Object.freeze({ className: normalizedClass });
+                const proxy = new Proxy(target, {
+                    get: (t, prop) => {
+                        if (prop === Symbol.toStringTag) {
+                            return "[DroidXClass " + t.className + "]";
+                        }
+                        if (typeof prop === "symbol") {
+                            return undefined;
+                        }
+                        if (prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON") {
+                            return undefined;
+                        }
+                        if (prop === "constructor" || prop === "__proto__") {
+                            return undefined;
+                        }
+                        if (prop === "${'$'}className" || prop === "className") {
+                            return t.className;
+                        }
+                        if (prop === "${'$'}new") {
+                            return (...args) => invoke("android.newInstance", {
+                                className: t.className,
+                                args: args
+                            }).then(wrapAndroidValue);
+                        }
+                        if (prop === "${'$'}get") {
+                            return (fieldName) => {
+                                if (typeof fieldName !== "string" || fieldName.length === 0) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Field name must be a non-empty string.")
+                                    );
+                                }
+                                return invoke("android.getStaticField", {
+                                    className: t.className,
+                                    field: fieldName
+                                }).then(unwrapAndroidResult);
+                            };
+                        }
+                        if (prop === "${'$'}describe") {
+                            return () => invoke("android.describe", { className: t.className });
+                        }
+                        if (prop === "${'$'}invoke") {
+                            return (methodName, args = [], options = undefined) => {
+                                if (typeof methodName !== "string" || methodName.length === 0) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Method name must be a non-empty string.")
+                                    );
+                                }
+                                if (!Array.isArray(args)) {
+                                    return Promise.reject(
+                                        createBridgeError("INVALID_ARGS", "Invocation args must be an array.")
+                                    );
+                                }
+                                return invoke("android.invokeStatic", {
+                                    className: t.className,
+                                    method: methodName,
+                                    args: args,
+                                    mainThread: !!(options && options.mainThread)
+                                }).then(unwrapAndroidResult);
+                            };
+                        }
+                        return (...args) => invoke("android.invokeStatic", {
+                            className: t.className,
+                            method: String(prop),
+                            args: args
+                        }).then(unwrapAndroidResult);
+                    }
+                });
+                classProxies.add(proxy);
+                return proxy;
+            }
+
+            function wrapAndroidValue(value) {
+                if (value === null || typeof value !== "object") {
+                    return value;
+                }
+                if (handleProxies.has(value) || classProxies.has(value)) {
+                    return value;
+                }
+                if (Array.isArray(value)) {
+                    return value.map(wrapAndroidValue);
+                }
+                if (typeof value.__droidxHandle === "string" && typeof value.className === "string") {
+                    return createHandleProxy(value.__droidxHandle, value.className);
+                }
+                const out = {};
+                const keys = Object.keys(value);
+                for (let i = 0; i < keys.length; i++) {
+                    const k = keys[i];
+                    Object.defineProperty(out, k, {
+                        value: wrapAndroidValue(value[k]),
+                        writable: true,
+                        enumerable: true,
+                        configurable: true
+                    });
+                }
+                return out;
+            }
+
+            function unwrapAndroidResult(res) {
+                return wrapAndroidValue(res ? res.value : null);
+            }
+
+            function extractHandleId(handleOrId) {
+                if (typeof handleOrId === "string" && handleOrId.length > 0) {
+                    return handleOrId;
+                }
+                if (handleOrId && typeof handleOrId === "object") {
+                    if (typeof handleOrId.${'$'}handle === "string" && handleOrId.${'$'}handle.length > 0) {
+                        return handleOrId.${'$'}handle;
+                    }
+                    if (typeof handleOrId.__droidxHandle === "string" && handleOrId.__droidxHandle.length > 0) {
+                        return handleOrId.__droidxHandle;
+                    }
+                }
+                throw createBridgeError("INVALID_ARGS", "Expected a native handle or non-empty handle ID.");
+            }
+
+            const androidApi = Object.freeze({
+                getContext: () => invoke("android.getContext", {}).then(wrapAndroidValue),
+                getSystemService: (name, options = undefined) => {
+                    if (typeof name !== "string" || name.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Service name must be a non-empty string."));
+                    }
+                    return invoke("android.getSystemService", {
+                        name: name,
+                        mainThread: !!(options && options.mainThread)
+                    }).then(wrapAndroidValue);
+                },
+                newInstance: (className, args = [], options = undefined) => {
+                    if (typeof className !== "string" || className.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Class name must be a non-empty string."));
+                    }
+                    if (!Array.isArray(args)) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Invocation args must be an array."));
+                    }
+                    return invoke("android.newInstance", {
+                        className: className,
+                        args: args,
+                        mainThread: !!(options && options.mainThread)
+                    }).then(wrapAndroidValue);
+                },
+                invokeStatic: (className, method, args = [], options = undefined) => {
+                    if (
+                        typeof className !== "string" || className.length === 0 ||
+                        typeof method !== "string" || method.length === 0
+                    ) {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "className and method must be non-empty strings.")
+                        );
+                    }
+                    if (!Array.isArray(args)) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Invocation args must be an array."));
+                    }
+                    return invoke("android.invokeStatic", {
+                        className: className,
+                        method: method,
+                        args: args,
+                        mainThread: !!(options && options.mainThread)
+                    }).then(unwrapAndroidResult);
+                },
+                invoke: (handleOrId, method, args = [], options = undefined) => {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    if (typeof method !== "string" || method.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Method name must be a non-empty string."));
+                    }
+                    if (!Array.isArray(args)) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Invocation args must be an array."));
+                    }
+                    return invoke("android.invoke", {
+                        handle: handleId,
+                        method: method,
+                        args: args,
+                        mainThread: !!(options && options.mainThread)
+                    }).then(unwrapAndroidResult);
+                },
+                getStaticField: (className, field) => {
+                    if (
+                        typeof className !== "string" || className.length === 0 ||
+                        typeof field !== "string" || field.length === 0
+                    ) {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "className and field must be non-empty strings.")
+                        );
+                    }
+                    return invoke("android.getStaticField", {
+                        className: className,
+                        field: field
+                    }).then(unwrapAndroidResult);
+                },
+                getField: (handleOrId, field) => {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    if (typeof field !== "string" || field.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "Field name must be a non-empty string."));
+                    }
+                    return invoke("android.getField", {
+                        handle: handleId,
+                        field: field
+                    }).then(unwrapAndroidResult);
+                },
+                release: (handleOrId) => {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    return invoke("android.release", { handle: handleId }).then((res) => !!(res && res.released));
+                },
+                releaseAll: () => invoke("android.releaseAll", {}).then((res) => (res ? res.releasedCount : 0)),
+                describe: (handleOrId) => {
+                    let handleId;
+                    try {
+                        handleId = extractHandleId(handleOrId);
+                    } catch (err) {
+                        return Promise.reject(err);
+                    }
+                    return invoke("android.describe", { handle: handleId });
+                },
+                class: (className) => createClassProxy(className),
+                typed: (typeName, value) => ({ __type: typeName, value: value })
+            });
+
             const droidxApi = Object.freeze({
                 device: Object.freeze({
                     getInfo: () => invoke("device.getInfo", {})
                 }),
-                storage: storageApi
+                storage: storageApi,
+                android: androidApi
             });
             """.trimIndent()
         } else {
@@ -237,6 +551,32 @@ object JsBootstrap {
                     remove: unsupportedBridgeError,
                     clear: unsupportedBridgeError,
                     keys: unsupportedBridgeError
+                }),
+                android: Object.freeze({
+                    getContext: unsupportedBridgeError,
+                    getSystemService: unsupportedBridgeError,
+                    newInstance: unsupportedBridgeError,
+                    invokeStatic: unsupportedBridgeError,
+                    invoke: unsupportedBridgeError,
+                    getStaticField: unsupportedBridgeError,
+                    getField: unsupportedBridgeError,
+                    release: unsupportedBridgeError,
+                    releaseAll: unsupportedBridgeError,
+                    describe: unsupportedBridgeError,
+                    class: (className) => new Proxy(
+                        Object.freeze({ className: String(className || "") }),
+                        {
+                            get: (t, prop) => {
+                                if (prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON") {
+                                    return undefined;
+                                }
+                                if (typeof prop === "symbol") return undefined;
+                                if (prop === "${'$'}className" || prop === "className") return t.className;
+                                return unsupportedBridgeError;
+                            }
+                        }
+                    ),
+                    typed: (typeName, value) => ({ __type: typeName, value: value })
                 })
             });
             """.trimIndent()
@@ -246,6 +586,9 @@ object JsBootstrap {
 $header
     "use strict";
 
+    const handleProxies = new WeakSet();
+    const classProxies = new WeakSet();
+
     function createCircularReplacer() {
         const seen = new WeakSet();
         return (_key, value) => {
@@ -253,6 +596,12 @@ $header
                 return value.toString() + "n";
             }
             if (typeof value === "object" && value !== null) {
+                if (handleProxies.has(value)) {
+                    return "[NativeObject " + value.${"$"}className + "#" + value.${"$"}handle + "]";
+                }
+                if (classProxies.has(value)) {
+                    return "[JavaClass " + value.${"$"}className + "]";
+                }
                 if (seen.has(value)) {
                     return "[Circular]";
                 }
@@ -270,6 +619,14 @@ $header
         if (kind === "number" || kind === "boolean") return String(value);
         if (kind === "bigint") return value.toString() + "n";
         if (kind === "symbol" || kind === "function") return value.toString();
+        if (kind === "object") {
+            if (handleProxies.has(value)) {
+                return "[NativeObject " + value.${"$"}className + "#" + value.${"$"}handle + "]";
+            }
+            if (classProxies.has(value)) {
+                return "[JavaClass " + value.${"$"}className + "]";
+            }
+        }
         if (value instanceof Error) {
             return value.stack ? String(value.stack) : (value.name + ": " + value.message);
         }

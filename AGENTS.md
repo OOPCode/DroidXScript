@@ -4,9 +4,7 @@
 
 DroidXScript is a general-purpose JavaScript scripting platform for Android.
 
-It is not limited to Android automation. Android API integration is one of its capabilities.
-
-The goal is to provide a standalone JavaScript execution environment with optional access to native Android capabilities through a controlled API.
+It is not limited to Android automation. Its core concept is combining **AndroidX JavaScriptEngine** and **Android APIs** to provide a standalone JavaScript execution environment with broad, controlled access to native Android capabilities within the host application's real security, permission, and sandbox boundaries.
 
 ## 2. Development Environment
 
@@ -103,10 +101,12 @@ adb logcat
 
 - Use AndroidX JavaScriptEngine for JavaScript execution.
 - Use MessagePort for controlled Kotlin-JavaScript communication.
-- Do not use addJavascriptInterface.
-- Do not expose unrestricted Kotlin or Android objects to JavaScript.
-- Use explicit API allowlists.
-- Validate bridge messages and handle errors.
+- Keep Platform Core (`Main`: runtime, bridge transport, workspace, UI) decoupled from Android API invocation subsystems.
+- Do not use `addJavascriptInterface`.
+- Do not expose raw, unmanaged, or unrestricted Kotlin or Android objects directly to JavaScript.
+- Controlled reflection-based Android API access is permitted through a dedicated **Reflection-based Android API Runtime** subsystem governed by an explicit `Access Controller` (allowlist/policy) and `Object Manager` (session-scoped native object handles with deterministic lifecycle cleanup and thread safety).
+- Explicit bridge modules (`BridgeModule`) and reflection-based Android API access must both validate bridge messages, enforce access policies, and handle errors cleanly.
+- Respect real Android platform boundaries: permission system, application sandbox, hidden API restrictions, and API-level differences.
 - Do not assume Node.js, npm, DOM, or browser APIs exist.
 - Do not treat JavaScript isolates as complete security boundaries.
 - Handle sandbox failures and resource limitations gracefully.

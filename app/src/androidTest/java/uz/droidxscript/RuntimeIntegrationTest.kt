@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.runtime.ConsoleEntry
 import uz.droidxscript.runtime.ConsoleLevel
 import uz.droidxscript.runtime.ExecutionResult
@@ -33,6 +34,7 @@ class RuntimeIntegrationTest {
     private lateinit var runtimeManager: RuntimeManager
     private lateinit var scriptRepository: ScriptRepository
     private lateinit var scriptStorageStore: ScriptStorageStore
+    private lateinit var reflectionRuntime: ReflectionRuntime
 
     @Before
     fun setUp() = runBlocking {
@@ -42,6 +44,7 @@ class RuntimeIntegrationTest {
         runtimeManager = app.runtimeManager
         scriptRepository = app.scriptRepository
         scriptStorageStore = app.scriptStorageStore
+        reflectionRuntime = app.reflectionRuntime
         runtimeManager.clearConsole()
         runtimeManager.selectScript(
             scriptId = ScriptRepository.MAIN_SCRIPT_ID,
@@ -430,6 +433,214 @@ class RuntimeIntegrationTest {
             runtimeManager.selectScript(ScriptRepository.MAIN_SCRIPT_ID, ScriptRepository.MAIN_SCRIPT_FILE_NAME)
             runCatching { scriptStorageStore.deleteStorage(tempScript.id) }
             runCatching { scriptRepository.deleteScript(tempScript.id) }
+        }
+    }
+
+    @Test
+    fun test12_reflectionSystemServiceSensorListAndProxyLifecycle() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              const manager = await droidx.android.getSystemService("sensor");
+              console.log(manager);
+              const resolvedSelf = await manager;
+              const sensors = await manager.getSensorList(-1);
+              const desc = await manager.${'$'}describe();
+              const firstSensorName = sensors.length > 0 ? await sensors[0].getName() : null;
+              const released = await manager.${'$'}release();
+              let postReleaseCode = null;
+              try {
+                await manager.getSensorList(-1);
+              } catch (err) {
+                postReleaseCode = err.code;
+              }
+              return {
+                sameAfterAwait: resolvedSelf === manager,
+                handle: manager.${'$'}handle,
+                className: manager.${'$'}className,
+                tag: Object.prototype.toString.call(manager),
+                sensorCount: sensors.length,
+                firstSensorName: firstSensorName,
+                hasSensorListMethod: Array.isArray(desc.methods) && desc.methods.includes("getSensorList"),
+                released: released,
+                postReleaseCode: postReleaseCode
+              };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertTrue(json.getBoolean("sameAfterAwait"))
+        val handleId = json.getString("handle")
+        val className = json.getString("className")
+        assertTrue(handleId.startsWith("h-"))
+        assertEquals("[object [DroidXHandle $className]]", json.getString("tag"))
+        assertTrue(json.getBoolean("hasSensorListMethod"))
+        assertTrue(json.getInt("sensorCount") >= 0)
+        if (json.getInt("sensorCount") > 0) {
+            assertTrue(json.getString("firstSensorName").isNotBlank())
+        }
+        assertTrue(json.getBoolean("released"))
+        assertEquals("HANDLE_NOT_FOUND", json.getString("postReleaseCode"))
+
+        val logged = awaitConsoleEntry { entry ->
+            entry.level == ConsoleLevel.LOG && entry.message == "[NativeObject $className#$handleId]"
+        }
+        assertEquals("[NativeObject $className#$handleId]", logged.message)
+    }
+
+    @Test
+    fun test13_reflectionStaticClassUriBuildAndHandleArgumentChaining() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              const Build = droidx.android.class("android.os.Build");
+              const model = await Build.${'$'}get("MODEL");
+              const Version = droidx.android.class("android.os.Build${'$'}VERSION");
+              const sdk = await Version.${'$'}get("SDK_INT");
+
+              const Uri = droidx.android.class("android.net.Uri");
+              const uri = await Uri.parse("https://droidx.uz/scripts?mode=test");
+              const host = await uri.getHost();
+              const mode = await uri.getQueryParameter("mode");
+
+              const Intent = droidx.android.class("android.content.Intent");
+              const intent = await Intent.${'$'}new("android.intent.action.VIEW");
+              await intent.setData(uri);
+              const dataString = await intent.getDataString();
+
+              return { model, sdk, host, mode, dataString };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertEquals(Build.MODEL, json.getString("model"))
+        assertEquals(Build.VERSION.SDK_INT, json.getInt("sdk"))
+        assertEquals("droidx.uz", json.getString("host"))
+        assertEquals("test", json.getString("mode"))
+        assertEquals("https://droidx.uz/scripts?mode=test", json.getString("dataString"))
+    }
+
+    @Test
+    fun test14_reflectionBlockedAccessFailsCleanlyWithoutCrashingRuntime() = runBlocking {
+        val result = runtimeManager.executeScript(
+            """
+            (async () => {
+              async function captureErrorCode(fn) {
+                try {
+                  await fn();
+                  return "UNEXPECTED_OK";
+                } catch (err) {
+                  return err.code || err.message;
+                }
+              }
+
+              const ctx = await droidx.android.getContext();
+              const RuntimeClass = droidx.android.class("java.lang.Runtime");
+              const ProcessBuilderClass = droidx.android.class("java.lang.ProcessBuilder");
+              const DexClassLoaderClass = droidx.android.class("dalvik.system.DexClassLoader");
+              const SystemClass = droidx.android.class("java.lang.System");
+              const JavaClass = droidx.android.class("java.lang.Class");
+
+              return {
+                runtimeCode: await captureErrorCode(() => RuntimeClass.getRuntime()),
+                processBuilderCode: await captureErrorCode(() => ProcessBuilderClass.${'$'}new(["echo"])),
+                dexLoaderCode: await captureErrorCode(() => DexClassLoaderClass.toString()),
+                systemExitCode: await captureErrorCode(() => SystemClass.exit(1)),
+                classForNameCode: await captureErrorCode(() => JavaClass.forName("android.os.Build")),
+                activityServiceCode: await captureErrorCode(() => droidx.android.getSystemService("activity")),
+                filesDirCode: await captureErrorCode(() => ctx.getFilesDir())
+              };
+            })();
+            """.trimIndent()
+        )
+
+        assertTrue("Expected Success, got $result", result is ExecutionResult.Success)
+        val json = JSONObject(requireNotNull((result as ExecutionResult.Success).value))
+        assertEquals("ACCESS_DENIED", json.getString("runtimeCode"))
+        assertEquals("ACCESS_DENIED", json.getString("processBuilderCode"))
+        assertEquals("ACCESS_DENIED", json.getString("dexLoaderCode"))
+        assertEquals("ACCESS_DENIED", json.getString("systemExitCode"))
+        assertEquals("ACCESS_DENIED", json.getString("classForNameCode"))
+        assertEquals("ACCESS_DENIED", json.getString("activityServiceCode"))
+        assertEquals("ACCESS_DENIED", json.getString("filesDirCode"))
+
+        assertEquals(RuntimeStatus.READY, runtimeManager.snapshot.value.status)
+        val recovery = runtimeManager.executeScript("2 + 3;")
+        assertEquals("5", (recovery as ExecutionResult.Success).value)
+    }
+
+    @Test
+    fun test15_reflectionSessionCleanupOnRestartAndScriptSwitch() = runBlocking {
+        val suffix = System.currentTimeMillis()
+        val scriptA = scriptRepository.createScript("refl_a_$suffix")
+        val scriptB = scriptRepository.createScript("refl_b_$suffix")
+        try {
+            assertTrue(runtimeManager.selectScript(scriptA.id, scriptA.name))
+            val createA = runtimeManager.executeScript(
+                """
+                (async () => {
+                  const Uri = droidx.android.class("android.net.Uri");
+                  const u = await Uri.parse("https://example.org/a");
+                  return u.${'$'}handle;
+                })();
+                """.trimIndent()
+            )
+            assertTrue("Expected Success, got $createA", createA is ExecutionResult.Success)
+            val oldHandleA = requireNotNull((createA as ExecutionResult.Success).value)
+            assertTrue(oldHandleA.startsWith("h-"))
+
+            // Restart isolate cleanly invalidates old handle ID
+            runtimeManager.restart()
+            val afterRestart = runtimeManager.executeScript(
+                """
+                (async () => {
+                  try {
+                    await droidx.android.invoke(${JSONObject.quote(oldHandleA)}, "getHost", []);
+                    return "UNEXPECTED_OK";
+                  } catch (err) {
+                    return err.code;
+                  }
+                })();
+                """.trimIndent()
+            )
+            assertEquals("HANDLE_NOT_FOUND", (afterRestart as ExecutionResult.Success).value)
+
+            // Create new handle in scriptA, switch to scriptB, verify scriptA handle cannot be accessed
+            val createA2 = runtimeManager.executeScript(
+                """
+                (async () => {
+                  const Uri = droidx.android.class("android.net.Uri");
+                  const u = await Uri.parse("https://example.org/b");
+                  return u.${'$'}handle;
+                })();
+                """.trimIndent()
+            )
+            val handleBeforeSwitch = requireNotNull((createA2 as ExecutionResult.Success).value)
+
+            assertTrue(runtimeManager.selectScript(scriptB.id, scriptB.name))
+            val accessFromB = runtimeManager.executeScript(
+                """
+                (async () => {
+                  try {
+                    await droidx.android.invoke(${JSONObject.quote(handleBeforeSwitch)}, "getHost", []);
+                    return "UNEXPECTED_OK";
+                  } catch (err) {
+                    return err.code;
+                  }
+                })();
+                """.trimIndent()
+            )
+            assertEquals("HANDLE_NOT_FOUND", (accessFromB as ExecutionResult.Success).value)
+        } finally {
+            runtimeManager.selectScript(ScriptRepository.MAIN_SCRIPT_ID, ScriptRepository.MAIN_SCRIPT_FILE_NAME)
+            scriptStorageStore.deleteStorage(scriptA.id)
+            scriptStorageStore.deleteStorage(scriptB.id)
+            scriptRepository.deleteScript(scriptA.id)
+            scriptRepository.deleteScript(scriptB.id)
         }
     }
 
