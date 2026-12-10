@@ -53,6 +53,15 @@ class BridgeDispatcher(
                 message = "Unknown bridge method: ${request.method}",
             )
 
+        val ns = request.method.substringBefore('.')
+        if (!context.capabilityChecker(ns)) {
+            return BridgeProtocol.buildErrorResponse(
+                id = request.id,
+                code = BridgeErrorCode.ACCESS_DENIED,
+                message = "Capability '$ns' is disabled by project policy",
+            )
+        }
+
         return try {
             val result = handler(context, request.args)
             BridgeProtocol.buildSuccessResponse(request.id, result)

@@ -28,6 +28,7 @@ class DroidXBridge(
     private val onBridgeWarning: (String) -> Unit,
     val sessionId: String = "$scriptId#${UUID.randomUUID()}",
     private val onSessionClosed: (String) -> Unit = {},
+    capabilityChecker: (namespace: String) -> Boolean = { true },
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
@@ -37,6 +38,7 @@ class DroidXBridge(
         sessionId = sessionId,
         isCancelled = { closed.get() },
         postEvent = ::postEvent,
+        capabilityChecker = capabilityChecker,
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "DroidXBridge").apply { isDaemon = true }

@@ -44,8 +44,9 @@ class WorkspaceFileStore(
     val maxFileBytes: Long = DEFAULT_MAX_FILE_BYTES,
     val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
     val maxListEntries: Int = DEFAULT_MAX_LIST_ENTRIES,
+    dirName: String = WORKSPACE_DIR_NAME,
 ) {
-    private val workspaceDir = File(baseDir, WORKSPACE_DIR_NAME)
+    private val workspaceDir = File(baseDir, dirName)
     private val mutex = Mutex()
 
     suspend fun readText(path: String): String = readBytes(path).toString(Charsets.UTF_8)

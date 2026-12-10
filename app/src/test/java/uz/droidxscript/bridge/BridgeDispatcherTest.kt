@@ -149,6 +149,15 @@ class BridgeDispatcherTest {
         )
         assertFalse(cancelledResp.getBoolean("success"))
         assertEquals(BridgeErrorCode.INTERNAL_ERROR.name, cancelledResp.getJSONObject("error").getString("code"))
+
+        val capabilityBlocked = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request("m4", "custom.ok", JSONObject()),
+                BridgeContext(scriptId = "abc", capabilityChecker = { ns -> ns != "custom" }),
+            )
+        )
+        assertFalse(capabilityBlocked.getBoolean("success"))
+        assertEquals(BridgeErrorCode.ACCESS_DENIED.name, capabilityBlocked.getJSONObject("error").getString("code"))
     }
 
     @Test

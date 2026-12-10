@@ -9,15 +9,42 @@ import uz.droidxscript.storage.WorkspaceInvalidArgumentException
 import uz.droidxscript.storage.WorkspaceIoException
 import uz.droidxscript.storage.WorkspaceQuotaExceededException
 
+interface ModuleSourceProvider {
+    suspend fun listModules(ownerId: String): List<String>
+    suspend fun loadSource(ownerId: String, candidatePath: String): Pair<String, String>?
+    fun workspaceFileStore(ownerId: String): WorkspaceFileStore?
+}
+
 /**
- * Bridge module exposing workspace script/module discovery and dynamic loading
+ * Bridge module exposing workspace/project script discovery and dynamic loading
  * under the `modules.*` namespace (`droidx.require`, `droidx.modules.*`).
  */
 class ModuleBridgeModule(
-    private val scriptRepository: ScriptRepository,
-    private val workspaceFileStore: WorkspaceFileStore? = null,
+    private val sourceProvider: ModuleSourceProvider,
     private val maxModuleBytes: Int = DEFAULT_MAX_MODULE_BYTES,
 ) : BridgeModule {
+
+    constructor(
+        scriptRepository: ScriptRepository,
+        workspaceFileStore: WorkspaceFileStore? = null,
+        maxModuleBytes: Int = DEFAULT_MAX_MODULE_BYTES,
+    ) : this(
+        sourceProvider = object : ModuleSourceProvider {
+            override suspend fun listModules(ownerId: String): List<String> {
+                return scriptRepository.listScripts().map { it.name }
+            }
+
+            override suspend fun loadSource(ownerId: String, candidatePath: String): Pair<String, String>? {
+                if ('/' in candidatePath) return null
+                return scriptRepository.loadScriptByName(candidatePath)?.let { (meta, source) ->
+                    meta.name to source
+                }
+            }
+
+            override fun workspaceFileStore(ownerId: String): WorkspaceFileStore? = workspaceFileStore
+        },
+        maxModuleBytes = maxModuleBytes,
+    )
 
     override val namespace: String = "modules"
 
@@ -27,15 +54,15 @@ class ModuleBridgeModule(
     )
 
     private suspend fun handleList(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         @Suppress("UNUSED_PARAMETER") args: JSONObject,
     ): JSONObject {
-        val names = scriptRepository.listScripts().map { it.name }
+        val names = sourceProvider.listModules(context.scriptId)
         return JSONObject().put("scripts", JSONArray(names))
     }
 
     private suspend fun handleLoad(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val rawSpecifier = args.opt("specifier") as? String
@@ -51,21 +78,19 @@ class ModuleBridgeModule(
             }
         }
 
-        if ('/' !in normalized) {
-            for (candidate in candidates) {
-                val found = scriptRepository.loadScriptByName(candidate)
-                if (found != null) {
-                    val (meta, source) = found
-                    enforceSizeLimit(meta.name, source)
-                    return JSONObject()
-                        .put("name", meta.name)
-                        .put("source", source)
-                        .put("origin", "script")
-                }
+        for (candidate in candidates) {
+            val found = sourceProvider.loadSource(context.scriptId, candidate)
+            if (found != null) {
+                val (name, source) = found
+                enforceSizeLimit(name, source)
+                return JSONObject()
+                    .put("name", name)
+                    .put("source", source)
+                    .put("origin", "script")
             }
         }
 
-        val store = workspaceFileStore
+        val store = sourceProvider.workspaceFileStore(context.scriptId)
         if (store != null) {
             for (candidate in candidates) {
                 val exists = try {

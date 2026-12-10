@@ -2,9 +2,11 @@ package uz.droidxscript.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -18,67 +20,139 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import uz.droidxscript.platform.ScriptUiDialog
-import uz.droidxscript.scripts.ScriptMetadata
+import uz.droidxscript.projects.ProjectFileArea
+import uz.droidxscript.projects.ProjectMetadata
 
 /**
- * Active modal dialog state for script workspace CRUD operations.
+ * Active modal dialog state for project and file CRUD operations.
  */
-sealed class ScriptDialogState {
-    data object None : ScriptDialogState()
-    data class Create(val error: String? = null) : ScriptDialogState()
-    data class Rename(val script: ScriptMetadata, val error: String? = null) : ScriptDialogState()
-    data class Delete(val script: ScriptMetadata, val error: String? = null) : ScriptDialogState()
+sealed class WorkspaceDialogState {
+    data object None : WorkspaceDialogState()
+    data class CreateProject(val error: String? = null) : WorkspaceDialogState()
+    data class RenameProject(val project: ProjectMetadata, val error: String? = null) : WorkspaceDialogState()
+    data class DeleteProject(val project: ProjectMetadata, val error: String? = null) : WorkspaceDialogState()
+    data class CreateFile(
+        val defaultArea: ProjectFileArea = ProjectFileArea.SRC,
+        val error: String? = null,
+    ) : WorkspaceDialogState()
+    data class RenameFile(
+        val area: ProjectFileArea,
+        val currentPath: String,
+        val error: String? = null,
+    ) : WorkspaceDialogState()
+    data class DeleteFile(
+        val area: ProjectFileArea,
+        val path: String,
+        val error: String? = null,
+    ) : WorkspaceDialogState()
 }
 
 @Composable
-fun ScriptDialogHost(
-    dialogState: ScriptDialogState,
+fun WorkspaceDialogHost(
+    dialogState: WorkspaceDialogState,
     onDismiss: () -> Unit,
-    onConfirmCreate: (String) -> Unit,
-    onConfirmRename: (String) -> Unit,
-    onConfirmDelete: () -> Unit,
+    onConfirmCreateProject: (String) -> Unit,
+    onConfirmRenameProject: (String) -> Unit,
+    onConfirmDeleteProject: () -> Unit,
+    onConfirmCreateFile: (ProjectFileArea, String) -> Unit,
+    onConfirmRenameFile: (ProjectFileArea, String, String) -> Unit,
+    onConfirmDeleteFile: (ProjectFileArea, String) -> Unit,
 ) {
     when (dialogState) {
-        ScriptDialogState.None -> Unit
-        is ScriptDialogState.Create -> CreateScriptDialog(
+        WorkspaceDialogState.None -> Unit
+        is WorkspaceDialogState.CreateProject -> TextInputDialog(
+            title = "New Project",
+            label = "Project name (e.g. SensorMonitor)",
+            initialValue = "",
+            confirmLabel = "Create",
             error = dialogState.error,
             onDismiss = onDismiss,
-            onConfirm = onConfirmCreate,
+            onConfirm = onConfirmCreateProject,
         )
-        is ScriptDialogState.Rename -> RenameScriptDialog(
-            script = dialogState.script,
+        is WorkspaceDialogState.RenameProject -> TextInputDialog(
+            title = "Rename Project",
+            label = "New project name",
+            initialValue = dialogState.project.name,
+            confirmLabel = "Rename",
             error = dialogState.error,
             onDismiss = onDismiss,
-            onConfirm = onConfirmRename,
+            onConfirm = onConfirmRenameProject,
         )
-        is ScriptDialogState.Delete -> DeleteScriptDialog(
-            script = dialogState.script,
+        is WorkspaceDialogState.DeleteProject -> ConfirmDeleteDialog(
+            title = "Delete Project",
+            message = "Delete \"${dialogState.project.name}\", all of its src/ & data/ files, and its isolated droidx.storage data? This cannot be undone.",
             error = dialogState.error,
             onDismiss = onDismiss,
-            onConfirm = onConfirmDelete,
+            onConfirm = onConfirmDeleteProject,
+        )
+        is WorkspaceDialogState.CreateFile -> CreateFileDialog(
+            defaultArea = dialogState.defaultArea,
+            error = dialogState.error,
+            onDismiss = onDismiss,
+            onConfirm = onConfirmCreateFile,
+        )
+        is WorkspaceDialogState.RenameFile -> TextInputDialog(
+            title = "Rename File (${dialogState.area.dirName}/)",
+            label = "New relative path",
+            initialValue = dialogState.currentPath,
+            confirmLabel = "Rename",
+            error = dialogState.error,
+            onDismiss = onDismiss,
+            onConfirm = { next -> onConfirmRenameFile(dialogState.area, dialogState.currentPath, next) },
+        )
+        is WorkspaceDialogState.DeleteFile -> ConfirmDeleteDialog(
+            title = "Delete File",
+            message = "Delete \"${dialogState.area.dirName}/${dialogState.path}\"? This cannot be undone.",
+            error = dialogState.error,
+            onDismiss = onDismiss,
+            onConfirm = { onConfirmDeleteFile(dialogState.area, dialogState.path) },
         )
     }
 }
 
 @Composable
-private fun CreateScriptDialog(
+private fun CreateFileDialog(
+    defaultArea: ProjectFileArea,
     error: String?,
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
+    onConfirm: (ProjectFileArea, String) -> Unit,
 ) {
-    var name by remember { mutableStateOf("") }
+    var selectedArea by remember(defaultArea) { mutableStateOf(defaultArea) }
+    var path by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("New Script") },
+        title = { Text("New Project File") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = selectedArea == ProjectFileArea.SRC,
+                        onClick = { selectedArea = ProjectFileArea.SRC },
+                        label = { Text("src/ (JS)") },
+                    )
+                    FilterChip(
+                        selected = selectedArea == ProjectFileArea.DATA,
+                        onClick = { selectedArea = ProjectFileArea.DATA },
+                        label = { Text("data/ (File)") },
+                    )
+                }
                 OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
+                    value = path,
+                    onValueChange = { path = it },
                     singleLine = true,
-                    label = { Text("Script name (e.g. helper.js)") },
-                    modifier = Modifier.fillMaxWidth(),
+                    label = {
+                        Text(
+                            if (selectedArea == ProjectFileArea.SRC) {
+                                "Path (e.g. helper.js or utils/api.js)"
+                            } else {
+                                "Path (e.g. config.json or notes.txt)"
+                            }
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_file_path_input"),
                     isError = error != null,
                 )
                 if (error != null) {
@@ -91,7 +165,7 @@ private fun CreateScriptDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(name) }) {
+            TextButton(onClick = { onConfirm(selectedArea, path) }) {
                 Text("Create")
             }
         },
@@ -104,24 +178,27 @@ private fun CreateScriptDialog(
 }
 
 @Composable
-private fun RenameScriptDialog(
-    script: ScriptMetadata,
+private fun TextInputDialog(
+    title: String,
+    label: String,
+    initialValue: String,
+    confirmLabel: String,
     error: String?,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
-    var name by remember(script.id) { mutableStateOf(script.name) }
+    var text by remember(title, initialValue) { mutableStateOf(initialValue) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Rename Script") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
+                    value = text,
+                    onValueChange = { text = it },
                     singleLine = true,
-                    label = { Text("New script name") },
+                    label = { Text(label) },
                     modifier = Modifier.fillMaxWidth(),
                     isError = error != null,
                 )
@@ -135,8 +212,8 @@ private fun RenameScriptDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(name) }) {
-                Text("Rename")
+            TextButton(onClick = { onConfirm(text) }) {
+                Text(confirmLabel)
             }
         },
         dismissButton = {
@@ -148,19 +225,20 @@ private fun RenameScriptDialog(
 }
 
 @Composable
-private fun DeleteScriptDialog(
-    script: ScriptMetadata,
+private fun ConfirmDeleteDialog(
+    title: String,
+    message: String,
     error: String?,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Delete Script") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Delete \"${script.name}\" and its isolated droidx.storage data? This cannot be undone.",
+                    text = message,
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 if (error != null) {

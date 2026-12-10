@@ -13,8 +13,10 @@ import uz.droidxscript.storage.WorkspaceQuotaExceededException
  * Bridge module exposing sandboxed app-private filesystem operations under `droidx.fs.*`.
  */
 class FsBridgeModule(
-    private val fileStore: WorkspaceFileStore,
+    private val fileStoreProvider: (BridgeContext) -> WorkspaceFileStore,
 ) : BridgeModule {
+
+    constructor(fileStore: WorkspaceFileStore) : this({ fileStore })
 
     override val namespace: String = "fs"
 
@@ -34,71 +36,71 @@ class FsBridgeModule(
     )
 
     private suspend fun handleReadText(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path")
-        val content = mapFsCall { fileStore.readText(path) }
+        val content = mapFsCall { fileStoreProvider(context).readText(path) }
         return JSONObject().put("content", content)
     }
 
     private suspend fun handleWriteText(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path")
         val content = args.opt("content") as? String
             ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument 'content' must be a string")
-        mapFsCall { fileStore.writeText(path, content) }
+        mapFsCall { fileStoreProvider(context).writeText(path, content) }
         return JSONObject().put("ok", true)
     }
 
     private suspend fun handleAppendText(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path")
         val content = args.opt("content") as? String
             ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument 'content' must be a string")
-        mapFsCall { fileStore.appendText(path, content) }
+        mapFsCall { fileStoreProvider(context).appendText(path, content) }
         return JSONObject().put("ok", true)
     }
 
     private suspend fun handleReadBase64(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path")
-        val b64 = mapFsCall { fileStore.readBase64(path) }
+        val b64 = mapFsCall { fileStoreProvider(context).readBase64(path) }
         return JSONObject().put("base64", b64)
     }
 
     private suspend fun handleWriteBase64(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path")
         val b64 = args.opt("base64") as? String
             ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument 'base64' must be a string")
-        mapFsCall { fileStore.writeBase64(path, b64) }
+        mapFsCall { fileStoreProvider(context).writeBase64(path, b64) }
         return JSONObject().put("ok", true)
     }
 
     private suspend fun handleExists(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path", allowEmpty = true)
-        val exists = mapFsCall { fileStore.exists(path) }
+        val exists = mapFsCall { fileStoreProvider(context).exists(path) }
         return JSONObject().put("exists", exists)
     }
 
     private suspend fun handleStat(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path", allowEmpty = true)
-        val st = mapFsCall { fileStore.stat(path) }
+        val st = mapFsCall { fileStoreProvider(context).stat(path) }
         return JSONObject()
             .put("exists", st.exists)
             .put("isFile", st.isFile)
@@ -108,11 +110,11 @@ class FsBridgeModule(
     }
 
     private suspend fun handleList(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = (args.opt("path") as? String) ?: ""
-        val entries = mapFsCall { fileStore.list(path) }
+        val entries = mapFsCall { fileStoreProvider(context).list(path) }
         val arr = JSONArray()
         for (entry in entries) {
             arr.put(
@@ -127,41 +129,41 @@ class FsBridgeModule(
     }
 
     private suspend fun handleMkdir(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path")
-        mapFsCall { fileStore.mkdir(path) }
+        mapFsCall { fileStoreProvider(context).mkdir(path) }
         return JSONObject().put("ok", true)
     }
 
     private suspend fun handleRemove(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val path = requirePath(args, "path")
         val recursive = (args.opt("recursive") as? Boolean) ?: false
-        val removed = mapFsCall { fileStore.remove(path, recursive) }
+        val removed = mapFsCall { fileStoreProvider(context).remove(path, recursive) }
         return JSONObject().put("removed", removed)
     }
 
     private suspend fun handleCopy(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val from = requirePath(args, "from")
         val to = requirePath(args, "to")
-        mapFsCall { fileStore.copy(from, to) }
+        mapFsCall { fileStoreProvider(context).copy(from, to) }
         return JSONObject().put("ok", true)
     }
 
     private suspend fun handleMove(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         args: JSONObject,
     ): JSONObject {
         val from = requirePath(args, "from")
         val to = requirePath(args, "to")
-        mapFsCall { fileStore.move(from, to) }
+        mapFsCall { fileStoreProvider(context).move(from, to) }
         return JSONObject().put("ok", true)
     }
 

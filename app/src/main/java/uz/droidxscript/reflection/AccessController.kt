@@ -5,6 +5,7 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -321,9 +322,13 @@ class AccessController(
     policy: ReflectionPolicy = ReflectionPolicy.default(),
 ) {
     private val policyRef = AtomicReference(policy)
+    private val sessionPolicies = ConcurrentHashMap<String, ReflectionPolicy>()
+
+    @PublishedApi
+    internal val activeThreadSessionId = ThreadLocal<String?>()
 
     val policy: ReflectionPolicy
-        get() = policyRef.get()
+        get() = activeThreadSessionId.get()?.let { sessionPolicies[it] } ?: policyRef.get()
 
     fun updatePolicy(newPolicy: ReflectionPolicy) {
         policyRef.set(newPolicy)
@@ -335,6 +340,34 @@ class AccessController(
             ReflectionAccessMode.STRICT -> ReflectionPolicy.strict()
         }
         policyRef.set(nextPolicy)
+    }
+
+    fun setSessionPolicy(sessionId: String, policy: ReflectionPolicy) {
+        sessionPolicies[sessionId] = policy
+    }
+
+    fun clearSessionPolicy(sessionId: String) {
+        sessionPolicies.remove(sessionId)
+    }
+
+    fun clearAllSessionPolicies() {
+        sessionPolicies.clear()
+    }
+
+    fun policyForSession(sessionId: String): ReflectionPolicy = sessionPolicies[sessionId] ?: policyRef.get()
+
+    inline fun <T> withSession(sessionId: String, block: () -> T): T {
+        val prev = activeThreadSessionId.get()
+        activeThreadSessionId.set(sessionId)
+        return try {
+            block()
+        } finally {
+            if (prev == null) {
+                activeThreadSessionId.remove()
+            } else {
+                activeThreadSessionId.set(prev)
+            }
+        }
     }
     /**
      * Validates a class name string before calling `Class.forName` so static initializers of

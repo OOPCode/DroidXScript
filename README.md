@@ -8,7 +8,7 @@ Combine AndroidX JavaScriptEngine and Android APIs to provide a standalone, gene
 
 ## Current Status
 
-**Phase 4 — Module System, Workspace Import/Export & Targeted Hardening** is implemented on top of **Phase 1 — Core Runtime MVP**, **Phase 2 — Script Workspace**, **Phase 3 — Standard Library & Timers**, and the decoupled **Reflection-based Android API Runtime**.
+**Phase 5 (Part 1) — Independent Projects, Per-Project Policy & Custom Strict Allowlist, Shared Multi-Isolate Core, Dedicated REPL & Side Panel UI** is implemented on top of Phases 1–4 and the decoupled **Reflection-based Android API Runtime**.
 
 See [docs/PHASE1.md](docs/PHASE1.md) for the Phase 1 specification and [AGENTS.md](AGENTS.md) for development environment rules.
 
@@ -59,6 +59,21 @@ See [docs/PHASE1.md](docs/PHASE1.md) for the Phase 1 specification and [AGENTS.m
 - **Dynamic reflection mode badge & toggle**:
   - Header badge (`API: FULL` / `API: STRICT`) toggles `AccessController` between `FULL_HOST_ACCESS` and `STRICT` (persisted via `SharedPreferences`) and exposes `droidx.android.getAccessMode()`.
 
+### Phase 5 (Part 1) — Independent Projects, Per-Project Policy, Multi-Isolate Core & REPL
+- **Independent project workspaces (`uz.droidxscript.projects`)**:
+  - Each project lives under `filesDir/projects/<projectId>/` (`project.json`, `policy.json`, `src/`, `data/`, `logs/`), with its own console stream, isolated `droidx.storage` data, isolated `droidx.fs` (`data/`), and project-scoped `src/` `require("./...")` module graph.
+  - Legacy `filesDir/scripts/`, `filesDir/workspace/`, and `filesDir/storage/main.json` data migrate automatically into the protected `Default` project on first launch without deleting legacy files.
+- **Per-project security policy & custom `STRICT` allowlist (`ProjectPolicy`)**:
+  - Toggle `FULL_HOST_ACCESS` ↔ `STRICT` per project or in REPL without affecting other active project isolates (`AccessController` per-session policies).
+  - Individually enable or disable `droidx.*` bridge capabilities (`device`, `storage`, `fs`, `http`, `clipboard`, `ui`, `crypto`, `time`, `modules`, `permissions`, `android`) via `BridgeContext.capabilityChecker`.
+  - Customize `STRICT` allowlist rules (Package Prefixes, Classes, System Services, Listener Interfaces) directly from the Project **Policy** tab.
+- **Shared multi-isolate engine (`SandboxProvider`, `IsolateSession`, `ProjectRuntimeManager`)**:
+  - Shares one process-wide `JavaScriptSandbox` across independent project isolates and the standalone **REPL** isolate, with configurable heap limits (`AppSettingsStore`, including default `4` max concurrent background isolates setting for Part 2).
+- **Project files, arbitrary import, `.zip` archive & sharing (`ProjectArchiveManager`)**:
+  - Import arbitrary files (`512 KiB` limit; auto-routed `.js` → `src/`, non-JS → `data/`), export individual files, export/import complete projects as `.droidx.zip` archives (with zip-slip & size guards), or share directly via Android `FileProvider` share sheet.
+- **Side Panel navigation (`ModalNavigationDrawer`) & dedicated REPL**:
+  - Left drawer switches between **Projects** (`Editor | Console | Policy | Files` inner tabs), **REPL** (independent interactive console with `↑`/`↓` command history, persistent `let`/`const`, and top-level `await`), and **Settings**.
+
 ### Reflection-based Android API Runtime (`droidx.android.*` & `droidx.permissions.*`)
 - **Decoupled reflection engine (`uz.droidxscript.reflection`)**: Pure Kotlin/Android reflection subsystem isolated from `androidx.javascriptengine.*`, `DroidXBridge`, `RuntimeManager`, `ScriptRepository`, and UI components, connected solely through `ReflectionBridgeModule` (`android.*` namespace).
 - **Dual-mode security policy (`AccessController` / `ReflectionPolicy`)**:
@@ -83,21 +98,23 @@ See [docs/PHASE1.md](docs/PHASE1.md) for the Phase 1 specification and [AGENTS.m
 
 ## Architecture Overview
 
-- **`uz.droidxscript.MainApplication`**: Owns the process-scoped `ActivityProvider`, `PermissionCoordinator`, `UiCoordinator`, `ScriptRepository`, `ScriptStorageStore`, `WorkspaceFileStore`, `TimerManager`, `ReflectionRuntime`, and `RuntimeManager` singletons.
+- **`uz.droidxscript.MainApplication`**: Owns the process-scoped `ActivityProvider`, `PermissionCoordinator`, `UiCoordinator`, `AppSettingsStore`, `SandboxProvider`, `ProjectRepository`, `ProjectArchiveManager`, `ProjectRuntimeManager`, `ScriptStorageStore`, `TimerManager`, `ReflectionRuntime`, and legacy `ScriptRepository` / `WorkspaceFileStore` / `RuntimeManager`.
 - **`uz.droidxscript.platform`**: Lifecycle-aware `ActivityProvider`, serialized `PermissionCoordinator` (`ActivityResultContracts.RequestMultiplePermissions`), and `UiCoordinator` keeping UI/Activity delegates separated from `RuntimeManager` and `ReflectionRuntime`.
-- **`uz.droidxscript.reflection`**: Decoupled Reflection-based Android API Runtime (`ReflectionRuntime`, `AccessController`, `ClassResolver`, `MethodResolver`, `InvocationEngine`, `TypeConverter`, `ObjectManager`, `AsyncCallbackHandler`, `AndroidCallbackAdapters`, `ReflectionModels`).
+- **`uz.droidxscript.reflection`**: Decoupled Reflection-based Android API Runtime (`ReflectionRuntime`, `AccessController`, `ClassResolver`, `MethodResolver`, `InvocationEngine`, `TypeConverter`, `ObjectManager`, `AsyncCallbackHandler`, `AndroidCallbackAdapters`, `ReflectionModels`) supporting both global policy defaults and thread-scoped per-session policies.
+- **`uz.droidxscript.projects` & `uz.droidxscript.settings`**: Independent project workspaces, per-project `policy.json`, legacy migration, `.zip` archive export/import/sharing (`ProjectRepository`, `ProjectArchiveManager`, `ProjectModels`), and persisted multi-isolate settings (`AppSettingsStore`).
 - **`uz.droidxscript.runtime`**:
-  - `RuntimeManager`: Manages the process-wide `JavaScriptSandbox`, active script-bound `JavaScriptIsolate`, `JS_FEATURE_*` probing, script switching (`selectScript`), per-isolate reflection/timer/UI session lifecycle cleanup, and state machine (`UNINITIALIZED`, `INITIALIZING`, `READY`, `EXECUTING`, `FAILED`, `TERMINATED`).
+  - `SandboxProvider` / `IsolateSession` / `ProjectRuntimeManager`: Manages the shared `JavaScriptSandbox` and concurrent per-project and REPL `JavaScriptIsolate` sessions with isolated console streams, `BridgeDispatcher` capability gating, and per-session `AccessController` policies.
+  - `RuntimeManager`: Preserved standalone session coordinator wired to the shared `SandboxProvider`.
   - `TimerManager`: Coroutine-based per-session timer & sleep scheduler with bounded capacity and deterministic cleanup.
   - `JsBootstrap` / `JsBootstrapAndroid` / `JsBootstrapStdlib` / `JsBootstrapModules`: Injects `console.*`, `setTimeout`/`setInterval`, `atob`/`btoa`/`TextEncoder`/`TextDecoder`/`URLSearchParams`, `require(...)`, `droidx.device.*`, `droidx.storage.*`, `droidx.time.*`, `droidx.http.*`, `droidx.fs.*`, `droidx.clipboard.*`, `droidx.ui.*`, `droidx.crypto.*`, `droidx.modules.*`, `droidx.require(...)`, `droidx.android.*`, `droidx.permissions.*`, `adaptResult`, `syncModules`, and `prepareExecution`.
   - `ScriptExecutor`: Evaluates sync scripts natively, adapts top-level `await` scripts cleanly via async execution plans (`async_expression`, `async_split`, `async_raw`), and normalizes return values and exceptions into `ExecutionResult`.
 - **`uz.droidxscript.bridge`**:
-  - `DroidXBridge`: Bidirectional `MessagePort` channel (`droidx_bridge`) bound immutably to the active `scriptId` and isolate `sessionId`, supporting Host → JS `event` forwarding (`callback`, `timer`), enforcing `MAX_MESSAGE_BYTES`, and releasing session handles on close.
+  - `DroidXBridge`: Bidirectional `MessagePort` channel (`droidx_bridge`) bound immutably to the active `scriptId`/`projectId`, `sessionId`, and `capabilityChecker`, supporting Host → JS `event` forwarding (`callback`, `timer`), enforcing `MAX_MESSAGE_BYTES`, and releasing session handles on close.
   - `BridgeModule` / `BridgeDispatcher`: Explicit method allowlist router parameterized by `BridgeContext` (`DeviceBridgeModule`, `StorageBridgeModule`, `ReflectionBridgeModule`, `PermissionBridgeModule`, `TimerBridgeModule`, `HttpBridgeModule`, `FsBridgeModule`, `ClipboardBridgeModule`, `UiBridgeModule`, `CryptoBridgeModule`, `ModuleBridgeModule`).
   - `BridgeMessage` (`BridgeProtocol`): Strict JSON-RPC request/response and console-event validator.
-- **`uz.droidxscript.storage`**: `ScriptStorageStore` (per-script `filesDir/storage/<scriptId>.json`) and `WorkspaceFileStore` (shared `filesDir/workspace/`).
-- **`uz.droidxscript.scripts.ScriptRepository`**: Manages `filesDir/scripts/index.json` metadata and script files with path-safety validation and `main.js` protection.
-- **`uz.droidxscript.ui`**: Single-screen Material 3 Compose workspace selector bar, CRUD dialogs, code editor with debounced autosave, Run/Save/Stop/Reset/Restart controls, runtime status header, and console viewer (`MainActivity`, `MainViewModel`, `MainScreen`, `ScriptDialogs`).
+- **`uz.droidxscript.storage`**: `ScriptStorageStore` (per-project/per-script `filesDir/storage/<id>.json`) and `WorkspaceFileStore` (per-project `data/` isolation and legacy `filesDir/workspace/`).
+- **`uz.droidxscript.scripts.ScriptRepository`**: Legacy workspace store retained for compatibility and automatic migration into `Default`.
+- **`uz.droidxscript.ui`**: Material 3 Compose Side Panel (`AppDrawerContent`), top status/mode/overflow header (`MainScreen`), inner project tabs (`ProjectEditorTab`, `ProjectConsoleTab`, `ProjectPolicyTab`, `ProjectFilesTab`), dedicated `ReplScreen`, `SettingsScreen`, shared `ConsoleOutputPane`, and CRUD/script dialogs (`MainActivity`, `MainViewModel`, `ScriptDialogs`).
 
 ## Remote Build and Device Testing
 

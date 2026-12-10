@@ -56,40 +56,70 @@ class ReflectionRuntime(
         }
     }
 
-    fun beginSession(sessionId: String) {
+    fun beginSession(sessionId: String, sessionPolicy: ReflectionPolicy? = null) {
+        if (sessionPolicy != null) {
+            accessController.setSessionPolicy(sessionId, sessionPolicy)
+        }
         objectManager.beginSession(sessionId)
+    }
+
+    fun updateSessionPolicy(sessionId: String, sessionPolicy: ReflectionPolicy) {
+        accessController.setSessionPolicy(sessionId, sessionPolicy)
+    }
+
+    fun getSessionAccessMode(sessionId: String): ReflectionAccessMode {
+        return accessController.policyForSession(sessionId).mode
     }
 
     fun releaseSession(sessionId: String) {
         asyncCallbackHandler.releaseSession(sessionId)
         objectManager.releaseSession(sessionId)
+        accessController.clearSessionPolicy(sessionId)
     }
 
     fun releaseAllSessions() {
         asyncCallbackHandler.releaseAllSessions()
         objectManager.releaseAllSessions()
+        accessController.clearAllSessionPolicies()
     }
 
     fun shutdown() {
         releaseAllSessions()
     }
 
+    private suspend inline fun <T> dispatchWithSession(
+        requestContext: ReflectionRequestContext,
+        mainThread: Boolean,
+        crossinline block: () -> T,
+    ): T {
+        return asyncCallbackHandler.dispatch(
+            mainThread = mainThread,
+            isCancelled = requestContext.isCancelled,
+        ) {
+            accessController.withSession(requestContext.sessionId) {
+                block()
+            }
+        }
+    }
+
     suspend fun getContext(requestContext: ReflectionRequestContext): NativeHandleDescriptor {
-        val ctx = if (policy.mode == ReflectionAccessMode.FULL_HOST_ACCESS) {
-            appContext?.applicationContext
-        } else {
-            safeContextWrapper
+        val ctx = accessController.withSession(requestContext.sessionId) {
+            if (policy.mode == ReflectionAccessMode.FULL_HOST_ACCESS) {
+                appContext?.applicationContext
+            } else {
+                safeContextWrapper
+            }
         } ?: throw ReflectionException(
             ReflectionErrorCode.INTERNAL_ERROR,
             "Application Context is unavailable",
         )
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             objectManager.register(requestContext.sessionId, ctx, ownedCloseable = false)
         }
     }
 
     suspend fun getActivity(requestContext: ReflectionRequestContext): NativeHandleDescriptor {
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             val activity = activityProvider() ?: throw ReflectionException(
                 ReflectionErrorCode.INVOCATION_ERROR,
                 "No active foreground Activity is currently available",
@@ -104,12 +134,14 @@ class ReflectionRuntime(
         serviceName: String,
         mainThread: Boolean = false,
     ): NativeHandleDescriptor {
-        accessController.checkSystemService(serviceName)
+        accessController.withSession(requestContext.sessionId) {
+            accessController.checkSystemService(serviceName)
+        }
         val baseContext = appContext?.applicationContext ?: throw ReflectionException(
             ReflectionErrorCode.INTERNAL_ERROR,
             "Application Context is unavailable",
         )
-        return asyncCallbackHandler.dispatch(mainThread = mainThread, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = mainThread) {
             val service = try {
                 baseContext.getSystemService(serviceName)
             } catch (se: SecurityException) {
@@ -140,8 +172,10 @@ class ReflectionRuntime(
         args: JSONArray = JSONArray(),
         mainThread: Boolean = false,
     ): NativeHandleDescriptor {
-        val decodedArgs = typeConverter.unwrapArguments(requestContext.sessionId, args)
-        return asyncCallbackHandler.dispatch(mainThread = mainThread, isCancelled = requestContext.isCancelled) {
+        val decodedArgs = accessController.withSession(requestContext.sessionId) {
+            typeConverter.unwrapArguments(requestContext.sessionId, args)
+        }
+        return dispatchWithSession(requestContext, mainThread = mainThread) {
             invocationEngine.newInstance(requestContext.sessionId, className, decodedArgs)
         }
     }
@@ -153,8 +187,10 @@ class ReflectionRuntime(
         args: JSONArray = JSONArray(),
         mainThread: Boolean = false,
     ): Any {
-        val decodedArgs = typeConverter.unwrapArguments(requestContext.sessionId, args)
-        return asyncCallbackHandler.dispatch(mainThread = mainThread, isCancelled = requestContext.isCancelled) {
+        val decodedArgs = accessController.withSession(requestContext.sessionId) {
+            typeConverter.unwrapArguments(requestContext.sessionId, args)
+        }
+        return dispatchWithSession(requestContext, mainThread = mainThread) {
             invocationEngine.invokeStatic(requestContext.sessionId, className, methodName, decodedArgs)
         }
     }
@@ -168,8 +204,10 @@ class ReflectionRuntime(
     ): Any {
         // Validate handle eagerly so cancelled/invalid handles fail promptly before dispatching
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        val decodedArgs = typeConverter.unwrapArguments(requestContext.sessionId, args)
-        return asyncCallbackHandler.dispatch(mainThread = mainThread, isCancelled = requestContext.isCancelled) {
+        val decodedArgs = accessController.withSession(requestContext.sessionId) {
+            typeConverter.unwrapArguments(requestContext.sessionId, args)
+        }
+        return dispatchWithSession(requestContext, mainThread = mainThread) {
             invocationEngine.invokeInstance(requestContext.sessionId, handleId, methodName, decodedArgs)
         }
     }
@@ -179,7 +217,7 @@ class ReflectionRuntime(
         className: String,
         fieldName: String,
     ): Any {
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             invocationEngine.getStaticField(requestContext.sessionId, className, fieldName)
         }
     }
@@ -190,7 +228,7 @@ class ReflectionRuntime(
         fieldName: String,
     ): Any {
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             invocationEngine.getInstanceField(requestContext.sessionId, handleId, fieldName)
         }
     }
@@ -202,8 +240,10 @@ class ReflectionRuntime(
         rawValue: Any?,
         mainThread: Boolean = false,
     ) {
-        val decodedValue = typeConverter.unwrapArgument(requestContext.sessionId, rawValue)
-        asyncCallbackHandler.dispatch(mainThread = mainThread, isCancelled = requestContext.isCancelled) {
+        val decodedValue = accessController.withSession(requestContext.sessionId) {
+            typeConverter.unwrapArgument(requestContext.sessionId, rawValue)
+        }
+        dispatchWithSession(requestContext, mainThread = mainThread) {
             invocationEngine.setStaticField(requestContext.sessionId, className, fieldName, decodedValue)
         }
     }
@@ -216,8 +256,10 @@ class ReflectionRuntime(
         mainThread: Boolean = false,
     ) {
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        val decodedValue = typeConverter.unwrapArgument(requestContext.sessionId, rawValue)
-        asyncCallbackHandler.dispatch(mainThread = mainThread, isCancelled = requestContext.isCancelled) {
+        val decodedValue = accessController.withSession(requestContext.sessionId) {
+            typeConverter.unwrapArgument(requestContext.sessionId, rawValue)
+        }
+        dispatchWithSession(requestContext, mainThread = mainThread) {
             invocationEngine.setInstanceField(requestContext.sessionId, handleId, fieldName, decodedValue)
         }
     }
@@ -229,7 +271,7 @@ class ReflectionRuntime(
         values: JSONArray? = null,
         base64: String? = null,
     ): NativeHandleDescriptor {
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             invocationEngine.newArray(
                 sessionId = requestContext.sessionId,
                 componentClassName = componentClassName,
@@ -242,14 +284,14 @@ class ReflectionRuntime(
 
     suspend fun arrayLength(requestContext: ReflectionRequestContext, handleId: String): Int {
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             invocationEngine.arrayLength(requestContext.sessionId, handleId)
         }
     }
 
     suspend fun arrayGet(requestContext: ReflectionRequestContext, handleId: String, index: Int): Any {
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             invocationEngine.arrayGet(requestContext.sessionId, handleId, index)
         }
     }
@@ -261,15 +303,17 @@ class ReflectionRuntime(
         rawValue: Any?,
     ) {
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        val decodedValue = typeConverter.unwrapArgument(requestContext.sessionId, rawValue)
-        asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        val decodedValue = accessController.withSession(requestContext.sessionId) {
+            typeConverter.unwrapArgument(requestContext.sessionId, rawValue)
+        }
+        dispatchWithSession(requestContext, mainThread = false) {
             invocationEngine.arraySet(requestContext.sessionId, handleId, index, decodedValue)
         }
     }
 
     suspend fun arrayToBase64(requestContext: ReflectionRequestContext, handleId: String): String {
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             invocationEngine.arrayToBase64(requestContext.sessionId, handleId)
         }
     }
@@ -286,7 +330,7 @@ class ReflectionRuntime(
 
     suspend fun describeHandle(requestContext: ReflectionRequestContext, handleId: String): HandleDescription {
         objectManager.requireHandle(requestContext.sessionId, handleId)
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             val instance = objectManager.requireHandle(requestContext.sessionId, handleId)
             val (methods, fields) = methodResolver.describeMembers(instance.javaClass)
             HandleDescription(
@@ -299,7 +343,7 @@ class ReflectionRuntime(
     }
 
     suspend fun describeClass(requestContext: ReflectionRequestContext, className: String): HandleDescription {
-        return asyncCallbackHandler.dispatch(mainThread = false, isCancelled = requestContext.isCancelled) {
+        return dispatchWithSession(requestContext, mainThread = false) {
             val clazz = classResolver.resolve(className)
             val (methods, fields) = methodResolver.describeMembers(clazz)
             HandleDescription(
@@ -316,36 +360,42 @@ class ReflectionRuntime(
         interfaceClassName: String,
         eventSink: CallbackEventSink,
     ): CallbackHandleDescriptor {
-        val iface = classResolver.resolveListenerInterface(interfaceClassName)
-        return asyncCallbackHandler.createCallbackProxy(
-            sessionId = requestContext.sessionId,
-            interfaceClass = iface,
-            eventSink = eventSink,
-            isCancelled = requestContext.isCancelled,
-        )
+        return accessController.withSession(requestContext.sessionId) {
+            val iface = classResolver.resolveListenerInterface(interfaceClassName)
+            asyncCallbackHandler.createCallbackProxy(
+                sessionId = requestContext.sessionId,
+                interfaceClass = iface,
+                eventSink = eventSink,
+                isCancelled = requestContext.isCancelled,
+            )
+        }
     }
 
     fun createBroadcastReceiver(
         requestContext: ReflectionRequestContext,
         eventSink: CallbackEventSink,
     ): CallbackHandleDescriptor {
-        return AndroidCallbackAdapters.createBroadcastReceiver(
-            sessionId = requestContext.sessionId,
-            asyncCallbackHandler = asyncCallbackHandler,
-            eventSink = eventSink,
-            isCancelled = requestContext.isCancelled,
-        )
+        return accessController.withSession(requestContext.sessionId) {
+            AndroidCallbackAdapters.createBroadcastReceiver(
+                sessionId = requestContext.sessionId,
+                asyncCallbackHandler = asyncCallbackHandler,
+                eventSink = eventSink,
+                isCancelled = requestContext.isCancelled,
+            )
+        }
     }
 
     fun createNetworkCallback(
         requestContext: ReflectionRequestContext,
         eventSink: CallbackEventSink,
     ): CallbackHandleDescriptor {
-        return AndroidCallbackAdapters.createNetworkCallback(
-            sessionId = requestContext.sessionId,
-            asyncCallbackHandler = asyncCallbackHandler,
-            eventSink = eventSink,
-            isCancelled = requestContext.isCancelled,
-        )
+        return accessController.withSession(requestContext.sessionId) {
+            AndroidCallbackAdapters.createNetworkCallback(
+                sessionId = requestContext.sessionId,
+                asyncCallbackHandler = asyncCallbackHandler,
+                eventSink = eventSink,
+                isCancelled = requestContext.isCancelled,
+            )
+        }
     }
 }

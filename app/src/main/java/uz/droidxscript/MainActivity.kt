@@ -1,5 +1,6 @@
 package uz.droidxscript
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -13,10 +14,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import uz.droidxscript.projects.ProjectFileArea
 import uz.droidxscript.ui.MainScreen
 import uz.droidxscript.ui.MainViewModel
 import uz.droidxscript.ui.ScriptUiDialogHost
@@ -27,8 +30,12 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var mainViewModel: MainViewModel
     private lateinit var permissionLauncher: ActivityResultLauncher<Array<String>>
-    private lateinit var importScriptLauncher: ActivityResultLauncher<Array<String>>
-    private lateinit var exportScriptLauncher: ActivityResultLauncher<String>
+    private lateinit var importFileLauncher: ActivityResultLauncher<Array<String>>
+    private lateinit var exportFileLauncher: ActivityResultLauncher<String>
+    private lateinit var exportProjectZipLauncher: ActivityResultLauncher<String>
+    private lateinit var importProjectZipLauncher: ActivityResultLauncher<Array<String>>
+
+    private var pendingExportTarget: Triple<String, ProjectFileArea, String>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,20 +45,37 @@ class MainActivity : ComponentActivity() {
         ) { results ->
             app.permissionCoordinator.onPermissionsResult(results)
         }
-        importScriptLauncher = registerForActivityResult(
+        importFileLauncher = registerForActivityResult(
             ActivityResultContracts.OpenDocument()
         ) { uri ->
             if (uri != null) {
-                handleImportUri(uri)
+                handleImportFileUri(uri)
             }
         }
-        exportScriptLauncher = registerForActivityResult(
-            ActivityResultContracts.CreateDocument("application/javascript")
+        exportFileLauncher = registerForActivityResult(
+            ActivityResultContracts.CreateDocument("*/*")
+        ) { uri ->
+            val target = pendingExportTarget
+            pendingExportTarget = null
+            if (uri != null && target != null) {
+                handleExportFileUri(uri, target.first, target.second, target.third)
+            }
+        }
+        exportProjectZipLauncher = registerForActivityResult(
+            ActivityResultContracts.CreateDocument("application/zip")
         ) { uri ->
             if (uri != null) {
-                handleExportUri(uri)
+                handleExportProjectZipUri(uri)
             }
         }
+        importProjectZipLauncher = registerForActivityResult(
+            ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                handleImportProjectZipUri(uri)
+            }
+        }
+
         app.activityProvider.attach(this)
         app.permissionCoordinator.attach(this, permissionLauncher)
         mainViewModel = ViewModelProvider(this, MainViewModel.factory(app))[MainViewModel::class.java]
@@ -62,40 +86,99 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    val code by mainViewModel.editorText.collectAsState()
+                    val activeSection by mainViewModel.activeSection.collectAsState()
+                    val activeProjectTab by mainViewModel.activeProjectTab.collectAsState()
                     val workspaceState by mainViewModel.workspaceState.collectAsState()
+                    val editorText by mainViewModel.editorText.collectAsState()
                     val dialogState by mainViewModel.dialogState.collectAsState()
-                    val runtimeSnapshot by mainViewModel.runtimeSnapshot.collectAsState()
-                    val consoleEntries by mainViewModel.consoleEntries.collectAsState()
-                    val reflectionAccessMode by mainViewModel.reflectionAccessMode.collectAsState()
+                    val headerSnapshot by mainViewModel.activeHeaderSnapshot.collectAsState()
+                    val headerReflectionMode by mainViewModel.activeHeaderReflectionMode.collectAsState()
+                    val projectSnapshot by mainViewModel.activeProjectSnapshot.collectAsState()
+                    val projectConsole by mainViewModel.activeProjectConsole.collectAsState()
+                    val replInput by mainViewModel.replInput.collectAsState()
+                    val replSnapshot by mainViewModel.replSnapshot.collectAsState()
+                    val replConsole by mainViewModel.replConsole.collectAsState()
+                    val appSettings by mainViewModel.appSettings.collectAsState()
+                    val sandboxCapabilities by mainViewModel.sandboxCapabilities.collectAsState()
                     val scriptUiDialog by app.uiCoordinator.activeDialog.collectAsState()
 
                     MainScreen(
-                        code = code,
+                        activeSection = activeSection,
+                        activeProjectTab = activeProjectTab,
                         workspaceState = workspaceState,
+                        editorText = editorText,
                         dialogState = dialogState,
-                        runtimeSnapshot = runtimeSnapshot,
-                        consoleEntries = consoleEntries,
-                        reflectionAccessMode = reflectionAccessMode,
-                        onCodeChanged = mainViewModel::onCodeChanged,
-                        onRunClick = mainViewModel::runScript,
-                        onSaveClick = mainViewModel::saveScript,
-                        onStopClick = mainViewModel::stopExecution,
-                        onRestartClick = mainViewModel::restartRuntime,
-                        onClearClick = mainViewModel::clearConsole,
-                        onSelectScript = mainViewModel::selectScript,
-                        onNewScriptClick = mainViewModel::openCreateDialog,
-                        onRenameScriptClick = mainViewModel::openRenameDialog,
-                        onDeleteScriptClick = mainViewModel::openDeleteDialog,
-                        onImportScriptClick = { importScriptLauncher.launch(arrayOf("*/*")) },
-                        onExportScriptClick = {
-                            exportScriptLauncher.launch(mainViewModel.workspaceState.value.activeScriptName)
+                        headerSnapshot = headerSnapshot,
+                        headerReflectionMode = headerReflectionMode,
+                        projectSnapshot = projectSnapshot,
+                        projectConsole = projectConsole,
+                        replInput = replInput,
+                        replSnapshot = replSnapshot,
+                        replConsole = replConsole,
+                        appSettings = appSettings,
+                        sandboxCapabilities = sandboxCapabilities,
+                        onSelectSection = mainViewModel::selectSection,
+                        onSelectProjectTab = mainViewModel::selectProjectTab,
+                        onSelectProject = mainViewModel::selectProject,
+                        onNewProjectClick = mainViewModel::openCreateProjectDialog,
+                        onRenameProjectClick = mainViewModel::openRenameProjectDialog,
+                        onDuplicateProjectClick = mainViewModel::duplicateActiveProject,
+                        onDeleteProjectClick = mainViewModel::openDeleteProjectDialog,
+                        onImportProjectZipClick = {
+                            importProjectZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
                         },
-                        onToggleReflectionMode = mainViewModel::toggleReflectionAccessMode,
+                        onExportProjectZipClick = {
+                            val name = mainViewModel.workspaceState.value.activeProjectName
+                                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                                .ifBlank { "project" }
+                            exportProjectZipLauncher.launch("$name.droidx.zip")
+                        },
+                        onShareProjectClick = ::handleShareProject,
+                        onOpenFile = mainViewModel::openProjectFile,
+                        onNewFileClick = mainViewModel::openCreateFileDialog,
+                        onDuplicateFileClick = mainViewModel::duplicateProjectFile,
+                        onRenameFileClick = mainViewModel::openRenameFileDialog,
+                        onDeleteFileClick = mainViewModel::openDeleteFileDialog,
+                        onSetEntryPoint = mainViewModel::setEntryPoint,
+                        onImportArbitraryFileClick = { importFileLauncher.launch(arrayOf("*/*")) },
+                        onExportFileClick = { area, path ->
+                            pendingExportTarget = Triple(workspaceState.activeProjectId, area, path)
+                            val suggested = path.substringAfterLast('/')
+                            exportFileLauncher.launch(suggested)
+                        },
+                        onRefreshFilesClick = mainViewModel::refreshProjectFiles,
+                        onFeedback = mainViewModel::setFeedbackMessage,
+                        onCodeChanged = mainViewModel::onCodeChanged,
+                        onSaveClick = mainViewModel::saveActiveFile,
+                        onRunFileClick = mainViewModel::runActiveFile,
+                        onRunEntryClick = mainViewModel::runEntryPoint,
+                        onStopProjectClick = mainViewModel::stopActiveProject,
+                        onResetProjectClick = mainViewModel::resetActiveProject,
+                        onClearProjectConsoleClick = mainViewModel::clearActiveProjectConsole,
+                        onToggleHeaderReflectionMode = mainViewModel::toggleHeaderReflectionMode,
+                        onToggleProjectReflectionMode = mainViewModel::toggleActiveProjectReflectionMode,
+                        onSetCapabilityEnabled = mainViewModel::setCapabilityEnabled,
+                        onAddStrictAllowlistItem = mainViewModel::addStrictAllowlistItem,
+                        onRemoveStrictAllowlistItem = mainViewModel::removeStrictAllowlistItem,
+                        onResetStrictAllowlistDefaults = mainViewModel::resetStrictAllowlistDefaults,
+                        onReplInputChanged = mainViewModel::onReplInputChanged,
+                        onReplEvalClick = mainViewModel::evalRepl,
+                        onReplHistoryPrevClick = mainViewModel::replHistoryPrevious,
+                        onReplHistoryNextClick = mainViewModel::replHistoryNext,
+                        onReplStopClick = mainViewModel::stopRepl,
+                        onReplResetClick = mainViewModel::resetRepl,
+                        onReplClearClick = mainViewModel::clearReplConsole,
+                        onSetMaxBackgroundIsolates = mainViewModel::setMaxBackgroundIsolates,
+                        onSetBackgroundHeapMb = mainViewModel::setBackgroundHeapMb,
+                        onSetInteractiveHeapMb = mainViewModel::setInteractiveHeapMb,
+                        onSetDefaultReflectionMode = mainViewModel::setDefaultReflectionMode,
                         onDismissDialog = mainViewModel::dismissDialog,
-                        onConfirmCreateScript = mainViewModel::createScript,
-                        onConfirmRenameScript = mainViewModel::renameActiveScript,
-                        onConfirmDeleteScript = mainViewModel::deleteActiveScript,
+                        onConfirmCreateProject = mainViewModel::createProject,
+                        onConfirmRenameProject = mainViewModel::renameActiveProject,
+                        onConfirmDeleteProject = mainViewModel::deleteActiveProject,
+                        onConfirmCreateFile = mainViewModel::createProjectFile,
+                        onConfirmRenameFile = mainViewModel::renameProjectFile,
+                        onConfirmDeleteFile = mainViewModel::deleteProjectFile,
                     )
 
                     ScriptUiDialogHost(
@@ -109,40 +192,110 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleImportUri(uri: Uri) {
+    private fun handleImportFileUri(uri: Uri) {
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 val displayName = queryDisplayName(uri)
                     ?: uri.lastPathSegment?.substringAfterLast('/')
-                    ?: "imported.js"
+                    ?: "imported.txt"
                 val bytes = contentResolver.openInputStream(uri)?.use { stream ->
-                    readBoundedUtf8Bytes(stream)
+                    readBoundedBytes(stream, MAX_IMPORT_FILE_BYTES)
                 } ?: throw IllegalStateException("Unable to open selected document")
-                displayName to bytes.toString(Charsets.UTF_8)
-            }.onSuccess { (name, content) ->
-                mainViewModel.importScript(suggestedName = name, content = content)
+                displayName to bytes
+            }.onSuccess { (name, bytes) ->
+                mainViewModel.importArbitraryFile(suggestedName = name, bytes = bytes)
             }.onFailure { err ->
                 mainViewModel.setFeedbackMessage("Import failed: ${err.message}")
             }
         }
     }
 
-    private fun handleExportUri(uri: Uri) {
-        val codeToExport = mainViewModel.editorText.value
-        val exportedName = mainViewModel.workspaceState.value.activeScriptName
+    private fun handleExportFileUri(
+        uri: Uri,
+        projectId: String,
+        area: ProjectFileArea,
+        relativePath: String,
+    ) {
+        val app = application as MainApplication
+        val curState = mainViewModel.workspaceState.value
+        val openBufferIfMatches = if (
+            curState.activeProjectId == projectId &&
+            curState.activeFileArea == area &&
+            curState.activeFilePath == relativePath &&
+            curState.isActiveFileTextEditable
+        ) {
+            mainViewModel.editorText.value.toByteArray(Charsets.UTF_8)
+        } else {
+            null
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
+                val bytes = openBufferIfMatches ?: app.projectRepository.readFileBytes(projectId, area, relativePath)
                 val out = contentResolver.openOutputStream(uri, "wt")
                     ?: contentResolver.openOutputStream(uri)
                     ?: throw IllegalStateException("Unable to open destination document")
                 out.use { stream ->
-                    stream.write(codeToExport.toByteArray(Charsets.UTF_8))
+                    stream.write(bytes)
                     stream.flush()
                 }
             }.onSuccess {
-                mainViewModel.setFeedbackMessage("Exported $exportedName")
+                mainViewModel.setFeedbackMessage("Exported ${area.dirName}/$relativePath")
             }.onFailure { err ->
                 mainViewModel.setFeedbackMessage("Export failed: ${err.message}")
+            }
+        }
+    }
+
+    private fun handleExportProjectZipUri(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val out = contentResolver.openOutputStream(uri, "w")
+                    ?: contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Unable to open destination ZIP")
+                out.use { stream ->
+                    mainViewModel.exportProjectArchiveToStream(stream)
+                }
+            }.onSuccess { projectName ->
+                mainViewModel.setFeedbackMessage("Exported project '$projectName' archive")
+            }.onFailure { err ->
+                mainViewModel.setFeedbackMessage("Project export failed: ${err.message}")
+            }
+        }
+    }
+
+    private fun handleImportProjectZipUri(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val displayName = queryDisplayName(uri)
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                    ?: "Imported Project"
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    mainViewModel.importProjectArchive(stream, displayName)
+                } ?: throw IllegalStateException("Unable to open selected ZIP archive")
+            }.onFailure { err ->
+                mainViewModel.setFeedbackMessage("Project import failed: ${err.message}")
+            }
+        }
+    }
+
+    private fun handleShareProject() {
+        lifecycleScope.launch {
+            runCatching {
+                val zipFile = mainViewModel.prepareProjectShareZip(cacheDir)
+                val contentUri = FileProvider.getUriForFile(
+                    this@MainActivity,
+                    "${packageName}.fileprovider",
+                    zipFile,
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    putExtra(Intent.EXTRA_SUBJECT, zipFile.nameWithoutExtension)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(shareIntent, "Share DroidXScript Project"))
+            }.onFailure { err ->
+                mainViewModel.setFeedbackMessage("Share failed: ${err.message}")
             }
         }
     }
@@ -158,25 +311,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun readBoundedUtf8Bytes(stream: java.io.InputStream): ByteArray {
+    private fun readBoundedBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray {
         val buffer = ByteArray(8192)
         val out = ByteArrayOutputStream()
         var total = 0
         while (true) {
             val read = stream.read(buffer)
-            if (read < 0) break
-            if (read == 0) continue
+            if (read <= 0) break
             total += read
-            if (total > MAX_IMPORT_SCRIPT_BYTES) {
-                throw IllegalArgumentException("File exceeds ${MAX_IMPORT_SCRIPT_BYTES / 1024} KiB import limit")
+            if (total > maxBytes) {
+                throw IllegalArgumentException("File exceeds ${maxBytes / 1024} KiB import limit")
             }
             out.write(buffer, 0, read)
         }
         return out.toByteArray()
-    }
-
-    companion object {
-        private const val MAX_IMPORT_SCRIPT_BYTES = 512 * 1024
     }
 
     override fun onStop() {
@@ -192,5 +340,9 @@ class MainActivity : ComponentActivity() {
         app.permissionCoordinator.detach(this, isChangingConfigurations = isChangingConfigurations)
         app.activityProvider.detach(this)
         super.onDestroy()
+    }
+
+    companion object {
+        private const val MAX_IMPORT_FILE_BYTES = 512 * 1024
     }
 }

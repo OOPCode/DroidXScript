@@ -262,10 +262,12 @@ class AsyncCallbackHandler(
         if (!activeFlag.get() || isCancelled()) return
         val jsonArgs = JSONArray()
         if (rawArgs != null) {
-            for (arg in rawArgs) {
-                val converted = runCatching { typeConverter.toJs(sessionId, arg) }
-                    .getOrElse { arg?.toString() ?: org.json.JSONObject.NULL }
-                jsonArgs.put(converted)
+            accessController.withSession(sessionId) {
+                for (arg in rawArgs) {
+                    val converted = runCatching { typeConverter.toJs(sessionId, arg) }
+                        .getOrElse { arg?.toString() ?: org.json.JSONObject.NULL }
+                    jsonArgs.put(converted)
+                }
             }
         }
         if (activeFlag.get() && !isCancelled()) {

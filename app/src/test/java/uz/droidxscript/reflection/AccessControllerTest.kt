@@ -244,6 +244,30 @@ class AccessControllerTest {
         runtime.accessController.checkSystemService("activity")
     }
 
+    @Test
+    fun perSessionPolicies_isolateCustomStrictAllowlistFromConcurrentFullAccessSession() {
+        val controller = AccessController(ReflectionPolicy.fullHostAccess())
+        val customStrict = ReflectionPolicy.strict().copy(
+            allowedClasses = ReflectionPolicy.DEFAULT_ALLOWED_CLASSES + "java.net.URI",
+        )
+        controller.setSessionPolicy("session-strict", customStrict)
+        controller.setSessionPolicy("session-full", ReflectionPolicy.fullHostAccess())
+
+        controller.withSession("session-strict") {
+            assertEquals(ReflectionAccessMode.STRICT, controller.policy.mode)
+            controller.checkClassName("java.net.URI")
+            assertAccessDenied { controller.checkClassName("java.lang.Runtime") }
+        }
+
+        controller.withSession("session-full") {
+            assertEquals(ReflectionAccessMode.FULL_HOST_ACCESS, controller.policy.mode)
+            controller.checkClassName("java.lang.Runtime")
+        }
+
+        controller.clearSessionPolicy("session-strict")
+        assertEquals(ReflectionAccessMode.FULL_HOST_ACCESS, controller.policyForSession("session-strict").mode)
+    }
+
     private inline fun assertAccessDenied(block: () -> Unit): ReflectionException {
         val caught = runCatching(block).exceptionOrNull()
         assertTrue("Expected ReflectionException(ACCESS_DENIED), got $caught", caught is ReflectionException)

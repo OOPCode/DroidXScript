@@ -10,6 +10,7 @@ data class BridgeContext(
     val sessionId: String = scriptId,
     val isCancelled: () -> Boolean = { false },
     val postEvent: (event: String, payload: JSONObject) -> Unit = { _, _ -> },
+    val capabilityChecker: (namespace: String) -> Boolean = { true },
 )
 
 /**

@@ -46,10 +46,10 @@ class ReflectionBridgeModule(
     )
 
     private suspend fun handleGetAccessMode(
-        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        context: BridgeContext,
         @Suppress("UNUSED_PARAMETER") args: JSONObject,
     ): JSONObject {
-        return JSONObject().put("mode", reflectionRuntime.accessMode.name)
+        return JSONObject().put("mode", reflectionRuntime.getSessionAccessMode(context.sessionId).name)
     }
 
     private suspend fun handleGetContext(

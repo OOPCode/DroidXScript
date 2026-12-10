@@ -62,6 +62,7 @@ class RuntimeManager(
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
     private val reflectionRuntime: ReflectionRuntime = ReflectionRuntime(context.applicationContext),
     permissionCoordinator: PermissionCoordinator = PermissionCoordinator(context.applicationContext),
+    private val sandboxProvider: SandboxProvider = SandboxProvider(context.applicationContext),
 ) {
     private val appContext = context.applicationContext
     private val bridgeDispatcher = BridgeDispatcher(
@@ -384,17 +385,18 @@ class RuntimeManager(
         }
 
         try {
-            val connectedSandbox = sandbox ?: run {
+            val existingSandbox = sandbox
+            val (connectedSandbox, caps) = if (existingSandbox != null) {
+                existingSandbox to probeCapabilities(existingSandbox)
+            } else {
                 updateSnapshot(
                     status = RuntimeStatus.INITIALIZING,
                     statusMessage = "Connecting to JavaScriptSandbox...",
                 )
-                JavaScriptSandbox.createConnectedInstanceAsync(appContext).await().also {
-                    sandbox = it
+                sandboxProvider.acquireSandbox().also { (acquired, _) ->
+                    sandbox = acquired
                 }
             }
-
-            val caps = probeCapabilities(connectedSandbox)
             updateSnapshot(
                 status = RuntimeStatus.INITIALIZING,
                 capabilities = caps,
@@ -741,13 +743,9 @@ class RuntimeManager(
     }
 
     private fun closeSandboxInternal() {
-        try {
-            sandbox?.close()
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed closing JavaScriptSandbox", t)
-        } finally {
-            sandbox = null
-        }
+        val current = sandbox
+        sandbox = null
+        sandboxProvider.closeSandboxIfMatches(current)
     }
 
     companion object {
