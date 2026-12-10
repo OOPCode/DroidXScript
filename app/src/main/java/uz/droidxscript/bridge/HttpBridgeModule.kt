@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Base64
@@ -102,92 +103,134 @@ class HttpBridgeModule(
             ioScope.launch {
                 var connection: HttpURLConnection? = null
                 try {
-                    if (cancelled.get() || context.isCancelled()) {
+                    val initialWasLocal = isLocalAddressHost(uri.host)
+                    var currentUri = uri
+                    var currentMethod = method
+                    var currentHeaders = headers.toMutableMap()
+                    var currentBody = requestBytes
+                    var redirectCount = 0
+
+                    while (true) {
+                        if (cancelled.get() || context.isCancelled()) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(BridgeException(BridgeErrorCode.CANCELLED, "HTTP request cancelled"))
+                            }
+                            return@launch
+                        }
+
+                        val conn = (currentUri.toURL().openConnection() as HttpURLConnection).apply {
+                            requestMethod = currentMethod
+                            connectTimeout = timeoutMs
+                            readTimeout = timeoutMs
+                            // Always keep automatic redirects off; follow manually with strict validation below.
+                            instanceFollowRedirects = false
+                            useCaches = false
+                            for ((k, v) in currentHeaders) {
+                                setRequestProperty(k, v)
+                            }
+                            if (currentBody != null) {
+                                doOutput = true
+                                setFixedLengthStreamingMode(currentBody.size)
+                            }
+                        }
+                        connection = conn
+                        activeConnection.set(conn)
+
+                        if (cancelled.get() || context.isCancelled()) {
+                            runCatching { conn.disconnect() }
+                            if (cont.isActive) {
+                                cont.resumeWithException(BridgeException(BridgeErrorCode.CANCELLED, "HTTP request cancelled"))
+                            }
+                            return@launch
+                        }
+
+                        if (currentBody != null) {
+                            conn.outputStream.use { os ->
+                                os.write(currentBody)
+                                os.flush()
+                            }
+                        }
+
+                        if (cancelled.get() || context.isCancelled()) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(BridgeException(BridgeErrorCode.CANCELLED, "HTTP request cancelled"))
+                            }
+                            return@launch
+                        }
+
+                        val status = conn.responseCode
+                        val location = conn.getHeaderField("Location")?.trim()
+
+                        if (followRedirects && status in REDIRECT_STATUS_CODES && !location.isNullOrEmpty()) {
+                            if (redirectCount >= MAX_REDIRECTS) {
+                                throw BridgeException(
+                                    BridgeErrorCode.NETWORK_ERROR,
+                                    "Too many HTTP redirects (max $MAX_REDIRECTS)",
+                                )
+                            }
+                            val nextUri = resolveAndValidateRedirectUri(
+                                currentUri = currentUri,
+                                location = location,
+                                allowLocalTarget = initialWasLocal,
+                            )
+                            val sameOrigin = isSameOrigin(currentUri, nextUri)
+                            if (!sameOrigin) {
+                                stripSensitiveHeaders(currentHeaders)
+                            }
+                            if (status == 303 || ((status == 301 || status == 302) && currentMethod == "POST")) {
+                                currentMethod = "GET"
+                                currentBody = null
+                                removeContentHeaders(currentHeaders)
+                            }
+                            activeConnection.compareAndSet(conn, null)
+                            runCatching { conn.disconnect() }
+                            connection = null
+                            currentUri = nextUri
+                            redirectCount++
+                            continue
+                        }
+
+                        val statusText = conn.responseMessage ?: ""
+                        val finalUrl = conn.url?.toString() ?: currentUri.toString()
+
+                        val respHeaders = JSONObject()
+                        for ((key, values) in conn.headerFields) {
+                            if (key != null && !values.isNullOrEmpty()) {
+                                respHeaders.put(key.lowercase(), values.joinToString(", "))
+                            }
+                        }
+
+                        val stream = if (status >= 400) {
+                            conn.errorStream
+                        } else {
+                            conn.inputStream
+                        }
+
+                        val bodyBytes = if (currentMethod == "HEAD" || stream == null) {
+                            ByteArray(0)
+                        } else {
+                            stream.use { input ->
+                                readBounded(input, maxResponseBytes) { cancelled.get() || context.isCancelled() }
+                            }
+                        }
+
+                        val out = JSONObject()
+                            .put("status", status)
+                            .put("statusText", statusText)
+                            .put("ok", status in 200..299)
+                            .put("url", finalUrl)
+                            .put("headers", respHeaders)
+
+                        if (responseType == "base64") {
+                            out.put("bodyBase64", Base64.getEncoder().encodeToString(bodyBytes))
+                        } else {
+                            out.put("body", bodyBytes.toString(Charsets.UTF_8))
+                        }
+
                         if (cont.isActive) {
-                            cont.resumeWithException(BridgeException(BridgeErrorCode.CANCELLED, "HTTP request cancelled"))
+                            cont.resume(out)
                         }
                         return@launch
-                    }
-
-                    val conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
-                        requestMethod = method
-                        connectTimeout = timeoutMs
-                        readTimeout = timeoutMs
-                        instanceFollowRedirects = followRedirects
-                        useCaches = false
-                        for ((k, v) in headers) {
-                            setRequestProperty(k, v)
-                        }
-                        if (requestBytes != null) {
-                            doOutput = true
-                            setFixedLengthStreamingMode(requestBytes.size)
-                        }
-                    }
-                    connection = conn
-                    activeConnection.set(conn)
-
-                    if (cancelled.get() || context.isCancelled()) {
-                        runCatching { conn.disconnect() }
-                        if (cont.isActive) {
-                            cont.resumeWithException(BridgeException(BridgeErrorCode.CANCELLED, "HTTP request cancelled"))
-                        }
-                        return@launch
-                    }
-
-                    if (requestBytes != null) {
-                        conn.outputStream.use { os ->
-                            os.write(requestBytes)
-                            os.flush()
-                        }
-                    }
-
-                    if (cancelled.get() || context.isCancelled()) {
-                        if (cont.isActive) {
-                            cont.resumeWithException(BridgeException(BridgeErrorCode.CANCELLED, "HTTP request cancelled"))
-                        }
-                        return@launch
-                    }
-
-                    val status = conn.responseCode
-                    val statusText = conn.responseMessage ?: ""
-                    val finalUrl = conn.url?.toString() ?: urlString
-
-                    val respHeaders = JSONObject()
-                    for ((key, values) in conn.headerFields) {
-                        if (key != null && !values.isNullOrEmpty()) {
-                            respHeaders.put(key.lowercase(), values.joinToString(", "))
-                        }
-                    }
-
-                    val stream = if (status >= 400) {
-                        conn.errorStream
-                    } else {
-                        conn.inputStream
-                    }
-
-                    val bodyBytes = if (method == "HEAD" || stream == null) {
-                        ByteArray(0)
-                    } else {
-                        stream.use { input ->
-                            readBounded(input, maxResponseBytes) { cancelled.get() || context.isCancelled() }
-                        }
-                    }
-
-                    val out = JSONObject()
-                        .put("status", status)
-                        .put("statusText", statusText)
-                        .put("ok", status in 200..299)
-                        .put("url", finalUrl)
-                        .put("headers", respHeaders)
-
-                    if (responseType == "base64") {
-                        out.put("bodyBase64", Base64.getEncoder().encodeToString(bodyBytes))
-                    } else {
-                        out.put("body", bodyBytes.toString(Charsets.UTF_8))
-                    }
-
-                    if (cont.isActive) {
-                        cont.resume(out)
                     }
                 } catch (ce: CancellationException) {
                     if (cont.isActive) {
@@ -332,12 +375,87 @@ class HttpBridgeModule(
         return null
     }
 
+    private fun resolveAndValidateRedirectUri(
+        currentUri: URI,
+        location: String,
+        allowLocalTarget: Boolean,
+    ): URI {
+        val nextUri = try {
+            currentUri.resolve(location)
+        } catch (e: Exception) {
+            throw BridgeException(BridgeErrorCode.NETWORK_ERROR, "Invalid redirect Location '$location': ${e.message}", e)
+        }
+        val nextScheme = nextUri.scheme?.lowercase()
+        if (nextScheme != "http" && nextScheme != "https") {
+            throw BridgeException(
+                BridgeErrorCode.ACCESS_DENIED,
+                "Redirect to unsupported scheme '$nextScheme' is blocked",
+            )
+        }
+        if (currentUri.scheme.equals("https", ignoreCase = true) && nextScheme == "http") {
+            throw BridgeException(
+                BridgeErrorCode.ACCESS_DENIED,
+                "HTTPS to HTTP redirect downgrade is blocked",
+            )
+        }
+        if (!allowLocalTarget && isLocalAddressHost(nextUri.host)) {
+            throw BridgeException(
+                BridgeErrorCode.ACCESS_DENIED,
+                "Redirect to local/loopback host '${nextUri.host}' is blocked",
+            )
+        }
+        return nextUri
+    }
+
+    private fun isSameOrigin(a: URI, b: URI): Boolean {
+        val schemeA = a.scheme?.lowercase() ?: ""
+        val schemeB = b.scheme?.lowercase() ?: ""
+        val hostA = a.host?.lowercase() ?: ""
+        val hostB = b.host?.lowercase() ?: ""
+        return schemeA == schemeB && hostA == hostB && effectivePort(a) == effectivePort(b)
+    }
+
+    private fun effectivePort(uri: URI): Int {
+        if (uri.port != -1) return uri.port
+        return if (uri.scheme.equals("https", ignoreCase = true)) 443 else 80
+    }
+
+    private fun isLocalAddressHost(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        val normalized = host.trim().lowercase().removeSurrounding("[", "]")
+        if (normalized == "localhost" || normalized.endsWith(".localhost")) return true
+        return runCatching {
+            val addrs = InetAddress.getAllByName(normalized)
+            addrs.any { it.isLoopbackAddress || it.isAnyLocalAddress || it.isLinkLocalAddress }
+        }.getOrDefault(false)
+    }
+
+    private fun stripSensitiveHeaders(headers: MutableMap<String, String>) {
+        val toRemove = headers.keys.filter { it.lowercase() in SENSITIVE_REDIRECT_HEADERS }
+        for (key in toRemove) {
+            headers.remove(key)
+        }
+    }
+
+    private fun removeContentHeaders(headers: MutableMap<String, String>) {
+        val toRemove = headers.keys.filter {
+            val lower = it.lowercase()
+            lower == "content-type" || lower == "content-length" || lower == "content-encoding"
+        }
+        for (key in toRemove) {
+            headers.remove(key)
+        }
+    }
+
     companion object {
         const val DEFAULT_TIMEOUT_MS = 15_000
         const val MIN_TIMEOUT_MS = 100
         const val MAX_TIMEOUT_MS = 60_000
         const val DEFAULT_MAX_BODY_BYTES = 512 * 1024
+        const val MAX_REDIRECTS = 5
 
+        private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+        private val SENSITIVE_REDIRECT_HEADERS = setOf("authorization", "proxy-authorization", "cookie")
         private val ALLOWED_METHODS = setOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
         private val ALLOWED_RESPONSE_TYPES = setOf("text", "json", "base64")
     }

@@ -257,4 +257,180 @@ class HttpBridgeModuleTest {
             serverThread.join(1000)
         }
     }
+
+    @Test
+    fun httpRequest_handlesRedirectsSafely_honorsFlagStripsCrossOriginAuthAndBlocksUnsafeTargets() = runTest {
+        val serverA = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val serverB = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val portA = serverA.localPort
+        val portB = serverB.localPort
+
+        fun startRedirectServer(server: ServerSocket): Thread = thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    thread(isDaemon = true) {
+                        runCatching {
+                            socket.use { s ->
+                                val reader = s.getInputStream().bufferedReader(Charsets.US_ASCII)
+                                val requestLine = reader.readLine() ?: return@use
+                                val path = requestLine.split(" ").getOrElse(1) { "/" }
+                                var authHeader = ""
+                                while (true) {
+                                    val hdr = reader.readLine() ?: break
+                                    if (hdr.isEmpty()) break
+                                    if (hdr.startsWith("Authorization:", ignoreCase = true)) {
+                                        authHeader = hdr.substringAfter(":").trim()
+                                    }
+                                }
+
+                                val out = s.getOutputStream()
+                                when (path) {
+                                    "/redir" -> {
+                                        out.write(
+                                            ("HTTP/1.1 302 Found\r\n" +
+                                                "Location: /final\r\n" +
+                                                "Content-Length: 0\r\nConnection: close\r\n\r\n")
+                                                .toByteArray(Charsets.US_ASCII)
+                                        )
+                                    }
+                                    "/cross" -> {
+                                        out.write(
+                                            ("HTTP/1.1 302 Found\r\n" +
+                                                "Location: http://127.0.0.1:$portB/checkAuth\r\n" +
+                                                "Content-Length: 0\r\nConnection: close\r\n\r\n")
+                                                .toByteArray(Charsets.US_ASCII)
+                                        )
+                                    }
+                                    "/badScheme" -> {
+                                        out.write(
+                                            ("HTTP/1.1 302 Found\r\n" +
+                                                "Location: file:///etc/passwd\r\n" +
+                                                "Content-Length: 0\r\nConnection: close\r\n\r\n")
+                                                .toByteArray(Charsets.US_ASCII)
+                                        )
+                                    }
+                                    "/loop" -> {
+                                        out.write(
+                                            ("HTTP/1.1 302 Found\r\n" +
+                                                "Location: /loop\r\n" +
+                                                "Content-Length: 0\r\nConnection: close\r\n\r\n")
+                                                .toByteArray(Charsets.US_ASCII)
+                                        )
+                                    }
+                                    "/final" -> {
+                                        val body = "arrived".toByteArray(Charsets.UTF_8)
+                                        out.write(
+                                            ("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n")
+                                                .toByteArray(Charsets.US_ASCII)
+                                        )
+                                        out.write(body)
+                                    }
+                                    "/checkAuth" -> {
+                                        val body = JSONObject().put("auth", authHeader).toString().toByteArray(Charsets.UTF_8)
+                                        out.write(
+                                            ("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n")
+                                                .toByteArray(Charsets.US_ASCII)
+                                        )
+                                        out.write(body)
+                                    }
+                                }
+                                out.flush()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Server closed
+            }
+        }
+
+        val threadA = startRedirectServer(serverA)
+        val threadB = startRedirectServer(serverB)
+        try {
+            val dispatcher = BridgeDispatcher(listOf(HttpBridgeModule()))
+            val ctx = BridgeContext("test", "s1")
+
+            // 1. followRedirects = false returns 302 directly
+            val noFollow = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "r1",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$portA/redir").put("followRedirects", false),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue(noFollow.getBoolean("success"))
+            assertEquals(302, noFollow.getJSONObject("result").getInt("status"))
+            assertEquals("/final", noFollow.getJSONObject("result").getJSONObject("headers").getString("location"))
+
+            // 2. followRedirects = true (default) follows valid redirect
+            val followed = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "r2",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$portA/redir"),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue(followed.getBoolean("success"))
+            assertEquals(200, followed.getJSONObject("result").getInt("status"))
+            assertEquals("arrived", followed.getJSONObject("result").getString("body"))
+            assertEquals("http://127.0.0.1:$portA/final", followed.getJSONObject("result").getString("url"))
+
+            // 3. Cross-origin redirect strips Authorization header
+            val crossOrigin = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "r3",
+                        "http.request",
+                        JSONObject()
+                            .put("url", "http://127.0.0.1:$portA/cross")
+                            .put("headers", JSONObject().put("Authorization", "Bearer secret-token")),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue(crossOrigin.getBoolean("success"))
+            assertEquals("", JSONObject(crossOrigin.getJSONObject("result").getString("body")).getString("auth"))
+
+            // 4. Redirect to file:// is blocked with ACCESS_DENIED
+            val badScheme = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "r4",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$portA/badScheme"),
+                    ),
+                    ctx,
+                )
+            )
+            assertFalse(badScheme.getBoolean("success"))
+            assertEquals(BridgeErrorCode.ACCESS_DENIED.name, badScheme.getJSONObject("error").getString("code"))
+
+            // 5. Redirect loop hits MAX_REDIRECTS and fails with NETWORK_ERROR
+            val loopResp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "r5",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$portA/loop"),
+                    ),
+                    ctx,
+                )
+            )
+            assertFalse(loopResp.getBoolean("success"))
+            assertEquals(BridgeErrorCode.NETWORK_ERROR.name, loopResp.getJSONObject("error").getString("code"))
+        } finally {
+            runCatching { serverA.close() }
+            runCatching { serverB.close() }
+            threadA.join(1000)
+            threadB.join(1000)
+        }
+    }
+
 }
