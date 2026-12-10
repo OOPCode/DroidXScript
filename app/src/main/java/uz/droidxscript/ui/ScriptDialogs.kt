@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import uz.droidxscript.platform.ScriptUiDialog
 import uz.droidxscript.scripts.ScriptMetadata
@@ -241,7 +242,9 @@ fun ScriptUiDialogHost(
                             value = input,
                             onValueChange = { input = it },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("script_prompt_input"),
                         )
                     }
                 },

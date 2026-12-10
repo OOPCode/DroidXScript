@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import uz.droidxscript.reflection.ReflectionAccessMode
 import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.runtime.ConsoleEntry
 import uz.droidxscript.runtime.ConsoleLevel
@@ -1231,6 +1232,221 @@ class RuntimeIntegrationTest {
         } finally {
             runCatching { server.close() }
             serverThread.join(1000)
+        }
+    }
+
+    @Test
+    fun test24_topLevelAwaitAndReplPersistence() = runBlocking {
+        // 1. Native REPL let/const persistence stays intact for non-await scripts
+        val decl = runtimeManager.executeScript("let replCount = 10;")
+        assertTrue("Expected Success, got $decl", decl is ExecutionResult.Success)
+
+        // 2. Single top-level await expression without IIFE wrapper
+        val exprRes = runtimeManager.executeScript("await droidx.device.getInfo();")
+        assertTrue("Expected Success, got $exprRes", exprRes is ExecutionResult.Success)
+        val exprJson = JSONObject(requireNotNull((exprRes as ExecutionResult.Success).value))
+        assertEquals(Build.MODEL, exprJson.getString("model"))
+
+        // 3. Multi-statement top-level await with trailing expression reading/mutating REPL state
+        val splitRes = runtimeManager.executeScript(
+            """
+            const info = await droidx.device.getInfo();
+            await droidx.time.sleep(15);
+            replCount += 5;
+            ({ model: info.model, count: replCount });
+            """.trimIndent()
+        )
+        assertTrue("Expected Success, got $splitRes", splitRes is ExecutionResult.Success)
+        val splitJson = JSONObject(requireNotNull((splitRes as ExecutionResult.Success).value))
+        assertEquals(Build.MODEL, splitJson.getString("model"))
+        assertEquals(15, splitJson.getInt("count"))
+
+        // 4. Multi-statement top-level await with explicit return
+        val returnRes = runtimeManager.executeScript(
+            """
+            const uuid = await droidx.crypto.randomUUID();
+            return { uuidLen: uuid.length, countNow: replCount };
+            """.trimIndent()
+        )
+        assertTrue("Expected Success, got $returnRes", returnRes is ExecutionResult.Success)
+        val retJson = JSONObject(requireNotNull((returnRes as ExecutionResult.Success).value))
+        assertEquals(36, retJson.getInt("uuidLen"))
+        assertEquals(15, retJson.getInt("countNow"))
+
+        // 5. Rejected top-level await propagates error cleanly
+        val errRes = runtimeManager.executeScript(
+            """
+            await Promise.reject(new Error("top-level-boom"));
+            """.trimIndent()
+        )
+        assertTrue("Expected Failure, got $errRes", errRes is ExecutionResult.Failure)
+        assertTrue((errRes as ExecutionResult.Failure).message.contains("top-level-boom"))
+    }
+
+    @Test
+    fun test25_moduleSystemRequireAndCacheInvalidation() = runBlocking {
+        val helper = scriptRepository.createScript(
+            "modHelper",
+            """
+            let loadCount = 0;
+            loadCount++;
+            exports.version = 1;
+            exports.loadCount = () => loadCount;
+            exports.greet = (n) => "Hello " + n;
+            """.trimIndent()
+        )
+        val circA = scriptRepository.createScript(
+            "circA",
+            """
+            exports.loaded = false;
+            const b = require("./circB.js");
+            exports.loaded = true;
+            exports.fromB = b.value;
+            """.trimIndent()
+        )
+        val circB = scriptRepository.createScript(
+            "circB",
+            """
+            const a = require("./circA");
+            exports.sawAInitialLoaded = a.loaded;
+            exports.value = 99;
+            """.trimIndent()
+        )
+
+        try {
+            val first = runtimeManager.executeScript(
+                """
+                const h1 = require("./modHelper.js");
+                const h2 = require("modHelper");
+                const a = require("./circA");
+                const b = require("./circB.js");
+                const list = await droidx.modules.list();
+
+                await droidx.fs.mkdir("moddir");
+                await droidx.fs.writeText("moddir/dyn.js", "module.exports = { tag: 'v1' };");
+                const dyn1 = await droidx.require("./moddir/dyn");
+
+                ({
+                  sameInstance: h1 === h2,
+                  version: h1.version,
+                  greeting: h1.greet("DroidX"),
+                  aFromB: a.fromB,
+                  aLoaded: a.loaded,
+                  bSawInitial: b.sawAInitialLoaded,
+                  hasHelperInList: list.includes("modHelper.js"),
+                  dynTag: dyn1.tag
+                });
+                """.trimIndent()
+            )
+            assertTrue("Expected Success, got $first", first is ExecutionResult.Success)
+            val json1 = JSONObject(requireNotNull((first as ExecutionResult.Success).value))
+            assertTrue(json1.getBoolean("sameInstance"))
+            assertEquals(1, json1.getInt("version"))
+            assertEquals("Hello DroidX", json1.getString("greeting"))
+            assertEquals(99, json1.getInt("aFromB"))
+            assertTrue(json1.getBoolean("aLoaded"))
+            assertFalse(json1.getBoolean("bSawInitial"))
+            assertTrue(json1.getBoolean("hasHelperInList"))
+            assertEquals("v1", json1.getString("dynTag"))
+
+            // Editing modHelper.js must invalidate JS cache automatically on next execution
+            scriptRepository.saveScript(
+                helper.id,
+                """
+                exports.version = 2;
+                exports.greet = (n) => "Updated " + n;
+                """.trimIndent()
+            )
+            val second = runtimeManager.executeScript(
+                """
+                const hUpdated = require("./modHelper.js");
+                await droidx.fs.writeText("moddir/dyn.js", "module.exports = { tag: 'v2' };");
+                const dyn2 = await droidx.require("./moddir/dyn.js");
+                ({ version: hUpdated.version, greeting: hUpdated.greet("DroidX"), dynTag: dyn2.tag });
+                """.trimIndent()
+            )
+            assertTrue("Expected Success, got $second", second is ExecutionResult.Success)
+            val json2 = JSONObject(requireNotNull((second as ExecutionResult.Success).value))
+            assertEquals(2, json2.getInt("version"))
+            assertEquals("Updated DroidX", json2.getString("greeting"))
+            assertEquals("v2", json2.getString("dynTag"))
+        } finally {
+            runCatching { scriptRepository.deleteScript(helper.id) }
+            runCatching { scriptRepository.deleteScript(circA.id) }
+            runCatching { scriptRepository.deleteScript(circB.id) }
+            runCatching {
+                app.workspaceFileStore.remove("moddir", recursive = true)
+            }
+        }
+    }
+
+    @Test
+    fun test26_deviceBatteryNetworkLocaleAndAccessMode() = runBlocking {
+        try {
+            val res = runtimeManager.executeScript(
+                """
+                const battery = await droidx.device.getBattery();
+                const network = await droidx.device.getNetwork();
+                const locale = await droidx.device.getLocale();
+                const initialMode = await droidx.android.getAccessMode();
+                ({ battery, network, locale, initialMode });
+                """.trimIndent()
+            )
+            assertTrue("Expected Success, got $res", res is ExecutionResult.Success)
+            val json = JSONObject(requireNotNull((res as ExecutionResult.Success).value))
+
+            val battery = json.getJSONObject("battery")
+            assertTrue(battery.getInt("level") in -1..100)
+            assertTrue(battery.has("isCharging"))
+            assertTrue(battery.getString("status").isNotBlank())
+
+            val network = json.getJSONObject("network")
+            assertTrue(network.has("connected"))
+            assertTrue(network.has("metered"))
+            assertTrue(network.getString("transport").isNotBlank())
+
+            val locale = json.getJSONObject("locale")
+            assertTrue(locale.getString("languageTag").isNotBlank())
+            assertTrue(locale.getString("timezoneId").isNotBlank())
+            assertEquals("FULL_HOST_ACCESS", json.getString("initialMode"))
+
+            // Switch reflection mode dynamically to STRICT
+            reflectionRuntime.setAccessMode(ReflectionAccessMode.STRICT)
+            val strictRes = runtimeManager.executeScript(
+                """
+                const mode = await droidx.android.getAccessMode();
+                let blockedCode = null;
+                try {
+                  await droidx.android.invokeStatic("java.lang.Runtime", "getRuntime", []);
+                } catch (e) {
+                  blockedCode = e.code;
+                }
+                const allowedBuild = await droidx.android.getStaticField("android.os.Build", "MODEL");
+                ({ mode, blockedCode, allowedBuild });
+                """.trimIndent()
+            )
+            assertTrue("Expected Success, got $strictRes", strictRes is ExecutionResult.Success)
+            val strictJson = JSONObject(requireNotNull((strictRes as ExecutionResult.Success).value))
+            assertEquals("STRICT", strictJson.getString("mode"))
+            assertEquals("ACCESS_DENIED", strictJson.getString("blockedCode"))
+            assertEquals(Build.MODEL, strictJson.getString("allowedBuild"))
+
+            // Switch back to FULL_HOST_ACCESS
+            reflectionRuntime.setAccessMode(ReflectionAccessMode.FULL_HOST_ACCESS)
+            val fullRes = runtimeManager.executeScript(
+                """
+                const mode = await droidx.android.getAccessMode();
+                const rt = await droidx.android.invokeStatic("java.lang.Runtime", "getRuntime", []);
+                const cpus = await rt.availableProcessors();
+                ({ mode, cpus });
+                """.trimIndent()
+            )
+            assertTrue("Expected Success, got $fullRes", fullRes is ExecutionResult.Success)
+            val fullJson = JSONObject(requireNotNull((fullRes as ExecutionResult.Success).value))
+            assertEquals("FULL_HOST_ACCESS", fullJson.getString("mode"))
+            assertTrue(fullJson.getInt("cpus") >= 1)
+        } finally {
+            reflectionRuntime.setAccessMode(ReflectionAccessMode.FULL_HOST_ACCESS)
         }
     }
 

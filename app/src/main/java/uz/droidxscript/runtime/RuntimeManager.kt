@@ -29,11 +29,14 @@ import uz.droidxscript.bridge.DeviceBridgeModule
 import uz.droidxscript.bridge.DroidXBridge
 import uz.droidxscript.bridge.FsBridgeModule
 import uz.droidxscript.bridge.HttpBridgeModule
+import uz.droidxscript.bridge.ModuleBridgeModule
 import uz.droidxscript.bridge.PermissionBridgeModule
 import uz.droidxscript.bridge.ReflectionBridgeModule
 import uz.droidxscript.bridge.StorageBridgeModule
 import uz.droidxscript.bridge.TimerBridgeModule
 import uz.droidxscript.bridge.UiBridgeModule
+import org.json.JSONArray
+import org.json.JSONObject
 import uz.droidxscript.platform.PermissionCoordinator
 import uz.droidxscript.platform.UiCoordinator
 import uz.droidxscript.reflection.ReflectionRuntime
@@ -50,9 +53,10 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class RuntimeManager(
     context: Context,
-    deviceApiHandler: DeviceApiHandler = DeviceApiHandler(),
+    deviceApiHandler: DeviceApiHandler = DeviceApiHandler(context.applicationContext),
     storageStore: ScriptStorageStore = ScriptStorageStore(context.applicationContext.filesDir),
     workspaceFileStore: WorkspaceFileStore = WorkspaceFileStore(context.applicationContext.filesDir),
+    private val scriptRepository: ScriptRepository = ScriptRepository(context.applicationContext.filesDir),
     private val timerManager: TimerManager = TimerManager(),
     private val uiCoordinator: UiCoordinator = UiCoordinator(context.applicationContext),
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
@@ -72,6 +76,7 @@ class RuntimeManager(
             ClipboardBridgeModule(appContext),
             UiBridgeModule(uiCoordinator),
             CryptoBridgeModule(),
+            ModuleBridgeModule(scriptRepository, workspaceFileStore),
         )
     )
     private val runtimeExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -97,6 +102,9 @@ class RuntimeManager(
 
     @Volatile
     private var activeSessionId: String? = null
+
+    @Volatile
+    private var lastSyncedModules: Map<String, String>? = null
 
     private val _snapshot = MutableStateFlow(RuntimeSnapshot())
     val snapshot: StateFlow<RuntimeSnapshot> = _snapshot.asStateFlow()
@@ -225,6 +233,7 @@ class RuntimeManager(
             }
 
             val result = try {
+                syncWorkspaceModulesIfNeeded(isolateToRun)
                 scriptExecutor.execute(isolate = isolateToRun, code = code)
             } finally {
                 activeExecutionGen.compareAndSet(executionGeneration, 0L)
@@ -460,6 +469,7 @@ class RuntimeManager(
         val gen = isolateGeneration.incrementAndGet()
         val sessionId = "$scriptId#$gen"
         activeSessionId = sessionId
+        lastSyncedModules = null
         reflectionRuntime.beginSession(sessionId)
 
         val params = IsolateStartupParameters()
@@ -652,6 +662,53 @@ class RuntimeManager(
         }
     }
 
+    private suspend fun syncWorkspaceModulesIfNeeded(isolate: JavaScriptIsolate) {
+        val allScripts = runCatching { scriptRepository.loadAllScripts() }
+            .getOrElse { err ->
+                Log.w(TAG, "Failed loading workspace scripts for module sync", err)
+                return
+            }
+
+        val maxTotalBytes = if (_snapshot.value.capabilities.evaluateWithoutTransactionLimit) {
+            MAX_PRELOAD_MODULES_TOTAL_BYTES
+        } else {
+            MAX_PRELOAD_MODULES_BINDER_SAFE_BYTES
+        }
+        val boundedSnapshot = LinkedHashMap<String, String>(allScripts.size)
+        var totalBytes = 0
+        for ((name, source) in allScripts) {
+            val sizeBytes = source.toByteArray(Charsets.UTF_8).size
+            if (sizeBytes > ModuleBridgeModule.DEFAULT_MAX_MODULE_BYTES) {
+                continue
+            }
+            if (totalBytes + sizeBytes > maxTotalBytes) {
+                continue
+            }
+            boundedSnapshot[name] = source
+            totalBytes += sizeBytes
+        }
+
+        if (boundedSnapshot == lastSyncedModules) {
+            return
+        }
+
+        val payload = JSONArray()
+        for ((name, source) in boundedSnapshot) {
+            payload.put(
+                JSONObject()
+                    .put("name", name)
+                    .put("source", source)
+            )
+        }
+        runCatching {
+            isolate.evaluateJavaScriptAsync("__droidx.syncModules($payload)").await()
+            lastSyncedModules = boundedSnapshot
+        }.onFailure { ce ->
+            if (ce is CancellationException) throw ce
+            Log.w(TAG, "Failed syncing workspace modules into isolate", ce)
+        }
+    }
+
     private fun closeIsolateAndBridgeInternal() {
         val closingSessionId = activeSessionId
         activeSessionId = null
@@ -698,5 +755,7 @@ class RuntimeManager(
         private const val DEFAULT_MAX_HEAP_BYTES = 64L * 1024 * 1024
         private const val DEFAULT_MAX_EVALUATION_RETURN_BYTES = 4 * 1024 * 1024
         private const val MAX_CONSOLE_ENTRIES = 500
+        private const val MAX_PRELOAD_MODULES_TOTAL_BYTES = 1_500_000
+        private const val MAX_PRELOAD_MODULES_BINDER_SAFE_BYTES = 512 * 1024
     }
 }

@@ -11,5 +11,8 @@ class DeviceBridgeModule(
 
     override fun handlers(): Map<String, BridgeMethodHandler> = mapOf(
         "device.getInfo" to { _, _ -> deviceApiHandler.getInfoJson() },
+        "device.getBattery" to { _, _ -> deviceApiHandler.getBatteryJson() },
+        "device.getNetwork" to { _, _ -> deviceApiHandler.getNetworkJson() },
+        "device.getLocale" to { _, _ -> deviceApiHandler.getLocaleJson() },
     )
 }

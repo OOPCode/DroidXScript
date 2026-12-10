@@ -38,11 +38,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uz.droidxscript.reflection.ReflectionAccessMode
 import uz.droidxscript.runtime.ConsoleEntry
 import uz.droidxscript.runtime.ConsoleLevel
 import uz.droidxscript.runtime.RuntimeSnapshot
@@ -58,6 +60,7 @@ fun MainScreen(
     dialogState: ScriptDialogState,
     runtimeSnapshot: RuntimeSnapshot,
     consoleEntries: List<ConsoleEntry>,
+    reflectionAccessMode: ReflectionAccessMode = ReflectionAccessMode.FULL_HOST_ACCESS,
     onCodeChanged: (String) -> Unit,
     onRunClick: () -> Unit,
     onSaveClick: () -> Unit,
@@ -68,6 +71,9 @@ fun MainScreen(
     onNewScriptClick: () -> Unit,
     onRenameScriptClick: () -> Unit,
     onDeleteScriptClick: () -> Unit,
+    onImportScriptClick: () -> Unit = {},
+    onExportScriptClick: () -> Unit = {},
+    onToggleReflectionMode: () -> Unit = {},
     onDismissDialog: () -> Unit,
     onConfirmCreateScript: (String) -> Unit,
     onConfirmRenameScript: (String) -> Unit,
@@ -97,7 +103,9 @@ fun MainScreen(
     ) {
         HeaderSection(
             snapshot = runtimeSnapshot,
+            reflectionAccessMode = reflectionAccessMode,
             feedbackMessage = workspaceState.feedbackMessage,
+            onToggleReflectionMode = onToggleReflectionMode,
         )
 
         ScriptWorkspaceBar(
@@ -107,6 +115,8 @@ fun MainScreen(
             onNewScriptClick = onNewScriptClick,
             onRenameScriptClick = onRenameScriptClick,
             onDeleteScriptClick = onDeleteScriptClick,
+            onImportScriptClick = onImportScriptClick,
+            onExportScriptClick = onExportScriptClick,
         )
 
         OutlinedTextField(
@@ -160,6 +170,8 @@ private fun ScriptWorkspaceBar(
     onNewScriptClick: () -> Unit,
     onRenameScriptClick: () -> Unit,
     onDeleteScriptClick: () -> Unit,
+    onImportScriptClick: () -> Unit,
+    onExportScriptClick: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val isBusy = runtimeStatus == RuntimeStatus.EXECUTING || workspaceState.isSwitchingScript
@@ -173,7 +185,7 @@ private fun ScriptWorkspaceBar(
             OutlinedButton(
                 onClick = { menuExpanded = true },
                 enabled = !isBusy,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 val selectorText = buildString {
@@ -211,26 +223,48 @@ private fun ScriptWorkspaceBar(
         }
 
         val compactPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-        TextButton(
-            onClick = onNewScriptClick,
-            enabled = !isBusy,
-            contentPadding = compactPadding,
+        Row(
+            modifier = Modifier
+                .weight(1.3f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("New")
-        }
-        TextButton(
-            onClick = onRenameScriptClick,
-            enabled = !isBusy,
-            contentPadding = compactPadding,
-        ) {
-            Text("Rename")
-        }
-        TextButton(
-            onClick = onDeleteScriptClick,
-            enabled = !isBusy && !workspaceState.isActiveScriptDefault,
-            contentPadding = compactPadding,
-        ) {
-            Text("Delete")
+            TextButton(
+                onClick = onNewScriptClick,
+                enabled = !isBusy,
+                contentPadding = compactPadding,
+            ) {
+                Text("New")
+            }
+            TextButton(
+                onClick = onRenameScriptClick,
+                enabled = !isBusy,
+                contentPadding = compactPadding,
+            ) {
+                Text("Rename")
+            }
+            TextButton(
+                onClick = onDeleteScriptClick,
+                enabled = !isBusy && !workspaceState.isActiveScriptDefault,
+                contentPadding = compactPadding,
+            ) {
+                Text("Delete")
+            }
+            TextButton(
+                onClick = onImportScriptClick,
+                enabled = !isBusy,
+                contentPadding = compactPadding,
+            ) {
+                Text("Import")
+            }
+            TextButton(
+                onClick = onExportScriptClick,
+                enabled = !isBusy,
+                contentPadding = compactPadding,
+            ) {
+                Text("Export")
+            }
         }
     }
 }
@@ -238,7 +272,9 @@ private fun ScriptWorkspaceBar(
 @Composable
 private fun HeaderSection(
     snapshot: RuntimeSnapshot,
+    reflectionAccessMode: ReflectionAccessMode,
     feedbackMessage: String?,
+    onToggleReflectionMode: () -> Unit,
 ) {
     val statusContainerColor = when (snapshot.status) {
         RuntimeStatus.READY -> MaterialTheme.colorScheme.primaryContainer
@@ -252,6 +288,18 @@ private fun HeaderSection(
         RuntimeStatus.FAILED, RuntimeStatus.TERMINATED -> MaterialTheme.colorScheme.onErrorContainer
         RuntimeStatus.UNINITIALIZED, RuntimeStatus.INITIALIZING -> MaterialTheme.colorScheme.onSecondaryContainer
     }
+    val modeLabel = when (reflectionAccessMode) {
+        ReflectionAccessMode.FULL_HOST_ACCESS -> "API: FULL"
+        ReflectionAccessMode.STRICT -> "API: STRICT"
+    }
+    val modeContainerColor = when (reflectionAccessMode) {
+        ReflectionAccessMode.FULL_HOST_ACCESS -> MaterialTheme.colorScheme.secondaryContainer
+        ReflectionAccessMode.STRICT -> MaterialTheme.colorScheme.tertiaryContainer
+    }
+    val modeContentColor = when (reflectionAccessMode) {
+        ReflectionAccessMode.FULL_HOST_ACCESS -> MaterialTheme.colorScheme.onSecondaryContainer
+        ReflectionAccessMode.STRICT -> MaterialTheme.colorScheme.onTertiaryContainer
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
@@ -264,16 +312,34 @@ private fun HeaderSection(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
             )
-            Surface(
-                color = statusContainerColor,
-                contentColor = statusContentColor,
-                shape = RoundedCornerShape(12.dp),
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = snapshot.status.name,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                )
+                Surface(
+                    onClick = onToggleReflectionMode,
+                    color = modeContainerColor,
+                    contentColor = modeContentColor,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("reflection_mode_badge"),
+                ) {
+                    Text(
+                        text = modeLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+                Surface(
+                    color = statusContainerColor,
+                    contentColor = statusContentColor,
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        text = snapshot.status.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
 

@@ -13,7 +13,7 @@ import org.json.JSONArray
  */
 class ReflectionRuntime(
     private val appContext: Context? = null,
-    val policy: ReflectionPolicy = ReflectionPolicy.default(),
+    policy: ReflectionPolicy = ReflectionPolicy.default(),
     private val activityProvider: () -> Activity? = { null },
     workerDispatcher: CoroutineDispatcher = Dispatchers.IO,
     mainDispatcherProvider: () -> CoroutineDispatcher = { Dispatchers.Main.immediate },
@@ -22,6 +22,14 @@ class ReflectionRuntime(
     maxCallbacksPerSession: Int = AsyncCallbackHandler.DEFAULT_MAX_CALLBACKS_PER_SESSION,
 ) {
     val accessController = AccessController(policy)
+    val policy: ReflectionPolicy
+        get() = accessController.policy
+    val accessMode: ReflectionAccessMode
+        get() = accessController.policy.mode
+
+    fun setAccessMode(mode: ReflectionAccessMode) {
+        accessController.setMode(mode)
+    }
     val objectManager = ObjectManager(maxHandlesPerSession)
     val classResolver = ClassResolver(accessController)
     val typeConverter = TypeConverter(objectManager, accessController, maxCollectionSize)

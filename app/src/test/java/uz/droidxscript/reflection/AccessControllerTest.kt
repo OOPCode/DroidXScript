@@ -221,6 +221,29 @@ class AccessControllerTest {
         assertAccessDenied { customController.checkSystemService("sensor") }
     }
 
+    @Test
+    fun dynamicModeSwitching_transitionsBetweenFullHostAccessAndStrict() {
+        val runtime = ReflectionRuntime(appContext = null)
+        assertEquals(ReflectionAccessMode.FULL_HOST_ACCESS, runtime.accessMode)
+
+        // Full access allows Runtime and general services
+        runtime.accessController.checkClassName("java.lang.Runtime")
+        runtime.accessController.checkSystemService("activity")
+
+        // Switch dynamically to STRICT
+        runtime.setAccessMode(ReflectionAccessMode.STRICT)
+        assertEquals(ReflectionAccessMode.STRICT, runtime.accessMode)
+        assertAccessDenied { runtime.accessController.checkClassName("java.lang.Runtime") }
+        assertAccessDenied { runtime.accessController.checkSystemService("activity") }
+        runtime.accessController.checkClassName("android.os.Build")
+
+        // Switch dynamically back to FULL_HOST_ACCESS
+        runtime.setAccessMode(ReflectionAccessMode.FULL_HOST_ACCESS)
+        assertEquals(ReflectionAccessMode.FULL_HOST_ACCESS, runtime.accessMode)
+        runtime.accessController.checkClassName("java.lang.Runtime")
+        runtime.accessController.checkSystemService("activity")
+    }
+
     private inline fun assertAccessDenied(block: () -> Unit): ReflectionException {
         val caught = runCatching(block).exceptionOrNull()
         assertTrue("Expected ReflectionException(ACCESS_DENIED), got $caught", caught is ReflectionException)

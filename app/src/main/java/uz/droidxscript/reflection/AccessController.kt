@@ -5,6 +5,7 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Controls how [AccessController] authorizes Android/JVM classes, members, system services, and callbacks.
@@ -317,8 +318,24 @@ data class ReflectionPolicy(
  * invocation, handle registration, or system service lookup.
  */
 class AccessController(
-    val policy: ReflectionPolicy = ReflectionPolicy.default(),
+    policy: ReflectionPolicy = ReflectionPolicy.default(),
 ) {
+    private val policyRef = AtomicReference(policy)
+
+    val policy: ReflectionPolicy
+        get() = policyRef.get()
+
+    fun updatePolicy(newPolicy: ReflectionPolicy) {
+        policyRef.set(newPolicy)
+    }
+
+    fun setMode(mode: ReflectionAccessMode) {
+        val nextPolicy = when (mode) {
+            ReflectionAccessMode.FULL_HOST_ACCESS -> ReflectionPolicy.fullHostAccess()
+            ReflectionAccessMode.STRICT -> ReflectionPolicy.strict()
+        }
+        policyRef.set(nextPolicy)
+    }
     /**
      * Validates a class name string before calling `Class.forName` so static initializers of
      * blocked or non-allowlisted classes never execute.

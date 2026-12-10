@@ -42,7 +42,15 @@ class ReflectionBridgeModule(
         "android.release" to ::handleRelease,
         "android.releaseAll" to ::handleReleaseAll,
         "android.describe" to ::handleDescribe,
+        "android.getAccessMode" to ::handleGetAccessMode,
     )
+
+    private suspend fun handleGetAccessMode(
+        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        @Suppress("UNUSED_PARAMETER") args: JSONObject,
+    ): JSONObject {
+        return JSONObject().put("mode", reflectionRuntime.accessMode.name)
+    }
 
     private suspend fun handleGetContext(
         context: BridgeContext,

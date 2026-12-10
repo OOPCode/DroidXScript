@@ -24,6 +24,18 @@ class ScriptExecutorOutputTest {
 
         val fallbackPlan = executor.parseExecutionPlan("not-json")
         assertEquals("raw", fallbackPlan.mode)
+
+        val asyncExprPlan = executor.parseExecutionPlan("""{"mode":"async_expression","expr":"await foo()"}""")
+        assertEquals("async_expression", asyncExprPlan.mode)
+        assertEquals("await foo()", asyncExprPlan.expr)
+
+        val asyncSplitPlan = executor.parseExecutionPlan("""{"mode":"async_split","prefix":"const a = await x();","expr":"a + 1"}""")
+        assertEquals("async_split", asyncSplitPlan.mode)
+        assertEquals("const a = await x();", asyncSplitPlan.prefix)
+        assertEquals("a + 1", asyncSplitPlan.expr)
+
+        val asyncRawPlan = executor.parseExecutionPlan("""{"mode":"async_raw"}""")
+        assertEquals("async_raw", asyncRawPlan.mode)
     }
 
     @Test

@@ -47,6 +47,9 @@ class ScriptExecutor {
             val (scriptToRun, expectsEnvelope) = when (plan.mode) {
                 "expression" -> "__droidx.adaptResult((\n${plan.expr}\n))" to true
                 "split" -> "${plan.prefix}\n__droidx.adaptResult((\n${plan.expr}\n))" to true
+                "async_expression" -> "__droidx.adaptResult((async () => (\n${plan.expr}\n))())" to true
+                "async_split" -> "__droidx.adaptResult((async () => {\n${plan.prefix}\nreturn (\n${plan.expr}\n);\n})())" to true
+                "async_raw" -> "__droidx.adaptResult((async () => {\n${code}\n})())" to true
                 else -> code to false
             }
 

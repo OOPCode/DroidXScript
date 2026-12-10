@@ -21,7 +21,10 @@ class BridgeDispatcherTest {
         }
         val dispatcher = BridgeDispatcher(handler)
 
-        assertEquals(setOf("device.getInfo"), dispatcher.allowedMethods())
+        assertEquals(
+            setOf("device.getInfo", "device.getBattery", "device.getNetwork", "device.getLocale"),
+            dispatcher.allowedMethods(),
+        )
 
         val responseRaw = dispatcher.dispatch(
             InboundBridgeMessage.Request(
@@ -108,7 +111,17 @@ class BridgeDispatcherTest {
             )
         )
 
-        assertEquals(setOf("device.getInfo", "custom.fail", "custom.ok"), dispatcher.allowedMethods())
+        assertEquals(
+            setOf(
+                "device.getInfo",
+                "device.getBattery",
+                "device.getNetwork",
+                "device.getLocale",
+                "custom.fail",
+                "custom.ok",
+            ),
+            dispatcher.allowedMethods(),
+        )
 
         val okResp = JSONObject(
             dispatcher.dispatch(

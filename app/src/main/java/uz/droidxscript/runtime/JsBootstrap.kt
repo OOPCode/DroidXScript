@@ -20,10 +20,12 @@ object JsBootstrap {
         val quotedPortName = JSONObject.quote(bridgePortName)
         val header = if (bridgeEnabled) "(async () => {" else "(() => {"
         val webUtilities = JsBootstrapStdlib.buildWebUtilitiesSection()
+        val modulesSupport = JsBootstrapModules.buildModulesSupportSection()
 
         val portSetup = if (bridgeEnabled) {
             val stdlibSection = JsBootstrapStdlib.buildStdlibSection()
             val androidSection = JsBootstrapAndroid.buildAndroidSection()
+            val modulesSection = JsBootstrapModules.buildModulesBridgeSection()
             """
             const port = await android.getNamedPort($quotedPortName);
             let nextRequestId = 0;
@@ -165,9 +167,14 @@ $stdlibSection
 
 $androidSection
 
+$modulesSection
+
             const droidxApi = Object.freeze({
                 device: Object.freeze({
-                    getInfo: () => invoke("device.getInfo", {})
+                    getInfo: () => invoke("device.getInfo", {}),
+                    getBattery: () => invoke("device.getBattery", {}),
+                    getNetwork: () => invoke("device.getNetwork", {}),
+                    getLocale: () => invoke("device.getLocale", {})
                 }),
                 storage: storageApi,
                 android: androidApi,
@@ -177,22 +184,29 @@ $androidSection
                 fs: fsApi,
                 clipboard: clipboardApi,
                 ui: uiApi,
-                crypto: cryptoApi
+                crypto: cryptoApi,
+                require: asyncRequireModule,
+                modules: modulesApi
             });
             """.trimIndent()
         } else {
             val unsupportedStdlib = JsBootstrapStdlib.buildUnsupportedStdlibEntries()
             val unsupportedAndroid = JsBootstrapAndroid.buildUnsupportedAndroidEntry()
+            val unsupportedModules = JsBootstrapModules.buildUnsupportedModulesEntries()
             """
             const unsupportedBridgeError = () => Promise.reject(
                 new Error("DroidX bridge is unavailable on this device (MessagePort or Promise return feature is unsupported).")
             );
             const droidxApi = Object.freeze({
                 device: Object.freeze({
-                    getInfo: unsupportedBridgeError
+                    getInfo: unsupportedBridgeError,
+                    getBattery: unsupportedBridgeError,
+                    getNetwork: unsupportedBridgeError,
+                    getLocale: unsupportedBridgeError
                 }),
 $unsupportedStdlib,
-$unsupportedAndroid
+$unsupportedAndroid,
+$unsupportedModules
             });
             """.trimIndent()
         }
@@ -205,6 +219,8 @@ $header
     const classProxies = new WeakSet();
 
 $webUtilities
+
+$modulesSupport
 
     function createCircularReplacer() {
         const seen = new WeakSet();
@@ -344,6 +360,37 @@ $webUtilities
         }
     }
 
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+    function canParseAsAsyncExpression(snippet) {
+        const trimmed = snippet.trim();
+        if (!trimmed) {
+            return null;
+        }
+        if (/^(?:async\s+)?function\b|^class\b|^\{/.test(trimmed)) {
+            return null;
+        }
+        const body = trimmed.replace(/;+\s*$/, "");
+        if (!body) {
+            return null;
+        }
+        try {
+            new AsyncFunction("return (\n" + body + "\n);");
+            return body;
+        } catch (_err) {
+            return null;
+        }
+    }
+
+    function canParseAsAsyncBody(snippet) {
+        try {
+            new AsyncFunction(snippet);
+            return true;
+        } catch (_err) {
+            return false;
+        }
+    }
+
     function prepareExecution(code) {
         if (typeof code !== "string" || !code.trim()) {
             return JSON.stringify({ mode: "empty" });
@@ -390,6 +437,45 @@ $webUtilities
             });
         }
 
+        // Support top-level `await` by checking if the script is invalid as sync script
+        // yet valid inside an async wrapper, while leaving authentic SyntaxErrors to raw mode.
+        if (!canParseAsScript(code)) {
+            const asyncWholeExpr = canParseAsAsyncExpression(code);
+            if (asyncWholeExpr !== null) {
+                return JSON.stringify({ mode: "async_expression", expr: asyncWholeExpr });
+            }
+
+            for (let i = newlineIndices.length - 1; i >= minCheckIndex; i--) {
+                const splitPos = newlineIndices[i];
+                const prefix = code.slice(0, splitPos);
+                const suffix = code.slice(splitPos + 1);
+                if (!prefix.trim() || !suffix.trim()) {
+                    continue;
+                }
+                const asyncSuffixExpr = canParseAsAsyncExpression(suffix);
+                if (asyncSuffixExpr === null) {
+                    continue;
+                }
+                if (!canParseAsAsyncBody(prefix)) {
+                    continue;
+                }
+                const endsWithSemicolon = prefix.trimEnd().endsWith(";");
+                const startsWithContinuation = /^[+\-*/%&|^=?:.,(\[`]/.test(suffix.trimStart());
+                if (!endsWithSemicolon && startsWithContinuation) {
+                    continue;
+                }
+                return JSON.stringify({
+                    mode: "async_split",
+                    prefix: prefix,
+                    expr: asyncSuffixExpr
+                });
+            }
+
+            if (canParseAsAsyncBody(code)) {
+                return JSON.stringify({ mode: "async_raw" });
+            }
+        }
+
         return JSON.stringify({ mode: "raw" });
     }
 
@@ -405,7 +491,8 @@ $portSetup
     Object.defineProperty(globalThis, "__droidx", {
         value: Object.freeze({
             adaptResult: adaptResult,
-            prepareExecution: prepareExecution
+            prepareExecution: prepareExecution,
+            syncModules: syncModules
         }),
         writable: false,
         enumerable: false,

@@ -562,6 +562,7 @@ internal object JsBootstrapAndroid {
                     }
                     return invoke("android.describe", { handle: handleId });
                 },
+                getAccessMode: () => invoke("android.getAccessMode", {}).then((res) => res ? res.mode : "UNKNOWN"),
                 class: (className) => createClassProxy(className),
                 typed: (typeName, value) => ({ __type: typeName, value: value })
             });
@@ -591,6 +592,7 @@ internal object JsBootstrapAndroid {
                     release: unsupportedBridgeError,
                     releaseAll: unsupportedBridgeError,
                     describe: unsupportedBridgeError,
+                    getAccessMode: unsupportedBridgeError,
                     class: (className) => new Proxy(
                         Object.freeze({ className: String(className || "") }),
                         {

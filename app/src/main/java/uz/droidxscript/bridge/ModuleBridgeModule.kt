@@ -1,0 +1,144 @@
+package uz.droidxscript.bridge
+
+import org.json.JSONArray
+import org.json.JSONObject
+import uz.droidxscript.scripts.ScriptRepository
+import uz.droidxscript.storage.WorkspaceAccessDeniedException
+import uz.droidxscript.storage.WorkspaceFileStore
+import uz.droidxscript.storage.WorkspaceInvalidArgumentException
+import uz.droidxscript.storage.WorkspaceIoException
+import uz.droidxscript.storage.WorkspaceQuotaExceededException
+
+/**
+ * Bridge module exposing workspace script/module discovery and dynamic loading
+ * under the `modules.*` namespace (`droidx.require`, `droidx.modules.*`).
+ */
+class ModuleBridgeModule(
+    private val scriptRepository: ScriptRepository,
+    private val workspaceFileStore: WorkspaceFileStore? = null,
+    private val maxModuleBytes: Int = DEFAULT_MAX_MODULE_BYTES,
+) : BridgeModule {
+
+    override val namespace: String = "modules"
+
+    override fun handlers(): Map<String, BridgeMethodHandler> = mapOf(
+        "modules.list" to ::handleList,
+        "modules.load" to ::handleLoad,
+    )
+
+    private suspend fun handleList(
+        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        @Suppress("UNUSED_PARAMETER") args: JSONObject,
+    ): JSONObject {
+        val names = scriptRepository.listScripts().map { it.name }
+        return JSONObject().put("scripts", JSONArray(names))
+    }
+
+    private suspend fun handleLoad(
+        @Suppress("UNUSED_PARAMETER") context: BridgeContext,
+        args: JSONObject,
+    ): JSONObject {
+        val rawSpecifier = args.opt("specifier") as? String
+            ?: throw BridgeException(
+                BridgeErrorCode.INVALID_ARGS,
+                "Argument 'specifier' must be a non-empty string",
+            )
+        val normalized = normalizeSpecifier(rawSpecifier)
+        val candidates = buildList {
+            add(normalized)
+            if (!normalized.endsWith(".js", ignoreCase = true)) {
+                add("$normalized.js")
+            }
+        }
+
+        if ('/' !in normalized) {
+            for (candidate in candidates) {
+                val found = scriptRepository.loadScriptByName(candidate)
+                if (found != null) {
+                    val (meta, source) = found
+                    enforceSizeLimit(meta.name, source)
+                    return JSONObject()
+                        .put("name", meta.name)
+                        .put("source", source)
+                        .put("origin", "script")
+                }
+            }
+        }
+
+        val store = workspaceFileStore
+        if (store != null) {
+            for (candidate in candidates) {
+                val exists = try {
+                    store.stat(candidate).let { it.exists && it.isFile }
+                } catch (e: WorkspaceInvalidArgumentException) {
+                    throw BridgeException(BridgeErrorCode.INVALID_ARGS, e.message ?: "Invalid module path", e)
+                } catch (e: WorkspaceAccessDeniedException) {
+                    throw BridgeException(BridgeErrorCode.ACCESS_DENIED, e.message ?: "Access denied", e)
+                }
+                if (!exists) continue
+
+                val source = try {
+                    store.readText(candidate)
+                } catch (e: WorkspaceQuotaExceededException) {
+                    throw BridgeException(BridgeErrorCode.QUOTA_EXCEEDED, e.message ?: "Module exceeds size limit", e)
+                } catch (e: WorkspaceInvalidArgumentException) {
+                    throw BridgeException(BridgeErrorCode.INVALID_ARGS, e.message ?: "Invalid module path", e)
+                } catch (e: WorkspaceAccessDeniedException) {
+                    throw BridgeException(BridgeErrorCode.ACCESS_DENIED, e.message ?: "Access denied", e)
+                } catch (e: WorkspaceIoException) {
+                    throw BridgeException(BridgeErrorCode.IO_ERROR, e.message ?: "Failed reading module", e)
+                }
+                enforceSizeLimit(candidate, source)
+                return JSONObject()
+                    .put("name", candidate)
+                    .put("source", source)
+                    .put("origin", "workspace")
+            }
+        }
+
+        throw BridgeException(BridgeErrorCode.IO_ERROR, "Module not found: $rawSpecifier")
+    }
+
+    private fun enforceSizeLimit(name: String, source: String) {
+        val byteLen = source.toByteArray(Charsets.UTF_8).size
+        if (byteLen > maxModuleBytes) {
+            throw BridgeException(
+                BridgeErrorCode.QUOTA_EXCEEDED,
+                "Module '$name' ($byteLen bytes) exceeds limit ($maxModuleBytes bytes)",
+            )
+        }
+    }
+
+    private fun normalizeSpecifier(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Module specifier must not be blank")
+        }
+        if ('\u0000' in trimmed || '\\' in trimmed || trimmed.startsWith("/")) {
+            throw BridgeException(
+                BridgeErrorCode.ACCESS_DENIED,
+                "Invalid module specifier path: $raw",
+            )
+        }
+        val segments = trimmed.split('/')
+        val cleanSegments = ArrayList<String>(segments.size)
+        for (segment in segments) {
+            when (segment) {
+                "", "." -> continue
+                ".." -> throw BridgeException(
+                    BridgeErrorCode.ACCESS_DENIED,
+                    "Parent traversal ('..') is not permitted in module specifier: $raw",
+                )
+                else -> cleanSegments.add(segment)
+            }
+        }
+        if (cleanSegments.isEmpty()) {
+            throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Invalid module specifier: $raw")
+        }
+        return cleanSegments.joinToString("/")
+    }
+
+    companion object {
+        const val DEFAULT_MAX_MODULE_BYTES = 512 * 1024
+    }
+}

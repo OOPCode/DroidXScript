@@ -16,6 +16,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uz.droidxscript.MainApplication
+import uz.droidxscript.reflection.ReflectionAccessMode
+import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.runtime.ConsoleEntry
 import uz.droidxscript.runtime.RuntimeManager
 import uz.droidxscript.runtime.RuntimeSnapshot
@@ -45,6 +47,8 @@ class MainViewModel(
     private val runtimeManager: RuntimeManager,
     private val scriptRepository: ScriptRepository,
     private val scriptStorageStore: ScriptStorageStore,
+    private val reflectionRuntime: ReflectionRuntime? = null,
+    private val onPersistReflectionMode: (ReflectionAccessMode) -> Unit = {},
 ) : ViewModel() {
 
     private val _editorText = MutableStateFlow("")
@@ -55,6 +59,11 @@ class MainViewModel(
 
     private val _dialogState = MutableStateFlow<ScriptDialogState>(ScriptDialogState.None)
     val dialogState: StateFlow<ScriptDialogState> = _dialogState.asStateFlow()
+
+    private val _reflectionAccessMode = MutableStateFlow(
+        reflectionRuntime?.accessMode ?: ReflectionAccessMode.FULL_HOST_ACCESS
+    )
+    val reflectionAccessMode: StateFlow<ReflectionAccessMode> = _reflectionAccessMode.asStateFlow()
 
     val runtimeSnapshot: StateFlow<RuntimeSnapshot> = runtimeManager.snapshot
     val consoleEntries: StateFlow<List<ConsoleEntry>> = runtimeManager.consoleEntries
@@ -447,6 +456,98 @@ class MainViewModel(
         runtimeManager.clearConsole()
     }
 
+    fun setFeedbackMessage(message: String?) {
+        _workspaceState.update { it.copy(feedbackMessage = message) }
+    }
+
+    fun toggleReflectionAccessMode() {
+        val next = when (_reflectionAccessMode.value) {
+            ReflectionAccessMode.FULL_HOST_ACCESS -> ReflectionAccessMode.STRICT
+            ReflectionAccessMode.STRICT -> ReflectionAccessMode.FULL_HOST_ACCESS
+        }
+        setReflectionAccessMode(next)
+    }
+
+    fun setReflectionAccessMode(mode: ReflectionAccessMode) {
+        reflectionRuntime?.setAccessMode(mode)
+        onPersistReflectionMode(mode)
+        _reflectionAccessMode.value = mode
+        val label = when (mode) {
+            ReflectionAccessMode.FULL_HOST_ACCESS -> "FULL_HOST_ACCESS"
+            ReflectionAccessMode.STRICT -> "STRICT (allowlist)"
+        }
+        _workspaceState.update {
+            it.copy(feedbackMessage = "Reflection mode: $label")
+        }
+    }
+
+    fun importScript(
+        suggestedName: String,
+        content: String,
+    ) {
+        if (runtimeSnapshot.value.status == RuntimeStatus.EXECUTING) {
+            _workspaceState.update {
+                it.copy(feedbackMessage = "Stop execution before importing a script")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            workspaceMutex.withLock {
+                _workspaceState.update { it.copy(isSwitchingScript = true, feedbackMessage = null) }
+                try {
+                    if (!flushPendingSaveLocked()) {
+                        return@withLock
+                    }
+                    if (runtimeSnapshot.value.status == RuntimeStatus.EXECUTING) {
+                        _workspaceState.update {
+                            it.copy(feedbackMessage = "Stop execution before importing a script")
+                        }
+                        return@withLock
+                    }
+
+                    val created = withContext(NonCancellable) {
+                        scriptRepository.importScript(suggestedName = suggestedName, content = content)
+                    }
+                    val switched = runtimeManager.selectScript(created.id, created.name)
+                    val updatedList = scriptRepository.listScripts()
+
+                    if (!switched) {
+                        _workspaceState.update {
+                            it.copy(
+                                scripts = updatedList,
+                                feedbackMessage = "Stop execution before switching to imported script",
+                            )
+                        }
+                        return@withLock
+                    }
+
+                    lastSavedText = content
+                    userEditedBeforeLoad = false
+                    _editorText.value = content
+                    _workspaceState.update {
+                        it.copy(
+                            scripts = updatedList,
+                            activeScriptId = created.id,
+                            activeScriptName = created.name,
+                            isActiveScriptDefault = created.isDefault,
+                            isDirty = false,
+                            feedbackMessage = "Imported ${created.name}",
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    _workspaceState.update {
+                        it.copy(feedbackMessage = "Import failed: ${t.message}")
+                    }
+                } finally {
+                    _workspaceState.update { it.copy(isSwitchingScript = false) }
+                }
+            }
+        }
+    }
+
     private fun currentActiveMetadata(): ScriptMetadata? {
         val state = _workspaceState.value
         return state.scripts.firstOrNull { it.id == state.activeScriptId }
@@ -534,6 +635,8 @@ class MainViewModel(
                         runtimeManager = application.runtimeManager,
                         scriptRepository = application.scriptRepository,
                         scriptStorageStore = application.scriptStorageStore,
+                        reflectionRuntime = application.reflectionRuntime,
+                        onPersistReflectionMode = application::persistReflectionAccessMode,
                     ) as T
                 }
             }

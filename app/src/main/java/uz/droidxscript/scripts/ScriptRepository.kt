@@ -42,16 +42,79 @@ class ScriptRepository(
             val entries = ensureWorkspaceInitializedLocked()
             val entry = entries.firstOrNull { it.id == scriptId }
                 ?: throw NoSuchElementException("Script not found: $scriptId")
-            val scriptFile = resolveScriptFileLocked(entry.fileName)
-            if (!scriptFile.exists()) {
-                if (entry.isDefault) {
-                    writeTextAtomicLocked(scriptFile, DEFAULT_SCRIPT)
-                } else {
-                    throw NoSuchElementException("Script file missing for: $scriptId")
-                }
-            }
-            scriptFile.readText(Charsets.UTF_8)
+            loadScriptEntryLocked(entry)
         }
+    }
+
+    suspend fun loadScriptByName(name: String): Pair<ScriptMetadata, String>? = withContext(Dispatchers.IO) {
+        val target = name.trim()
+        if (target.isEmpty()) return@withContext null
+        mutex.withLock {
+            val entries = ensureWorkspaceInitializedLocked()
+            val entry = entries.firstOrNull { it.name.equals(target, ignoreCase = true) }
+                ?: return@withLock null
+            val source = loadScriptEntryLocked(entry)
+            entry to source
+        }
+    }
+
+    suspend fun loadAllScripts(): Map<String, String> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val entries = ensureWorkspaceInitializedLocked().sortedWith(SCRIPT_COMPARATOR)
+            val result = LinkedHashMap<String, String>(entries.size)
+            for (entry in entries) {
+                val scriptFile = resolveScriptFileLocked(entry.fileName)
+                val source = if (scriptFile.exists()) {
+                    scriptFile.readText(Charsets.UTF_8)
+                } else if (entry.isDefault) {
+                    writeTextAtomicLocked(scriptFile, DEFAULT_SCRIPT)
+                    DEFAULT_SCRIPT
+                } else {
+                    continue
+                }
+                result[entry.name] = source
+            }
+            result
+        }
+    }
+
+    suspend fun importScript(
+        suggestedName: String,
+        content: String,
+    ): ScriptMetadata = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val entries = ensureWorkspaceInitializedLocked().toMutableList()
+            val uniqueName = buildUniqueImportName(suggestedName = suggestedName, existing = entries)
+            val id = UUID.randomUUID().toString()
+            val fileName = "$id.js"
+            val now = System.currentTimeMillis()
+            val metadata = ScriptMetadata(
+                id = id,
+                name = uniqueName,
+                fileName = fileName,
+                isDefault = false,
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+
+            val scriptFile = resolveScriptFileLocked(fileName)
+            writeTextAtomicLocked(scriptFile, content)
+            entries.add(metadata)
+            writeIndexLocked(entries)
+            metadata
+        }
+    }
+
+    private fun loadScriptEntryLocked(entry: ScriptMetadata): String {
+        val scriptFile = resolveScriptFileLocked(entry.fileName)
+        if (!scriptFile.exists()) {
+            if (entry.isDefault) {
+                writeTextAtomicLocked(scriptFile, DEFAULT_SCRIPT)
+            } else {
+                throw NoSuchElementException("Script file missing for: ${entry.id}")
+            }
+        }
+        return scriptFile.readText(Charsets.UTF_8)
     }
 
     /**
@@ -301,6 +364,44 @@ class ScriptRepository(
             throw IllegalArgumentException("A script named '$normalized' already exists")
         }
         return normalized
+    }
+
+    private fun buildUniqueImportName(
+        suggestedName: String,
+        existing: List<ScriptMetadata>,
+    ): String {
+        val leaf = suggestedName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace("\u0000", "")
+            .replace("\n", "")
+            .replace("\r", "")
+            .replace("..", "")
+            .trim()
+            .trimStart('.')
+        val rawBase = if (leaf.endsWith(".js", ignoreCase = true)) {
+            leaf.dropLast(3).trim()
+        } else {
+            leaf
+        }
+        val cleanBase = rawBase.trimStart('.').ifBlank { "imported" }
+        val maxBaseLen = MAX_SCRIPT_NAME_LENGTH - 3 // ".js"
+
+        val baseCandidate = "${cleanBase.take(maxBaseLen)}.js"
+        if (existing.none { it.name.equals(baseCandidate, ignoreCase = true) }) {
+            return baseCandidate
+        }
+
+        var counter = 2
+        while (true) {
+            val suffix = "_$counter"
+            val allowedBaseLen = (maxBaseLen - suffix.length).coerceAtLeast(1)
+            val candidate = "${cleanBase.take(allowedBaseLen)}$suffix.js"
+            if (existing.none { it.name.equals(candidate, ignoreCase = true) }) {
+                return candidate
+            }
+            counter++
+        }
     }
 
     private fun isSafeFileName(fileName: String): Boolean {

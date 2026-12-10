@@ -93,4 +93,37 @@ class ScriptRepositoryTest {
         assertFalse(deletedFile.exists())
         assertEquals(1, repo.listScripts().size)
     }
+
+    @Test
+    fun loadAllAndLoadByNameAndImportScript_handleSanitizationAndCollisions() = runTest {
+        val baseDir = tempFolder.newFolder("app_files_import")
+        val repo = ScriptRepository(baseDir)
+
+        repo.createScript("util", "exports.v = 1;")
+        val all = repo.loadAllScripts()
+        assertEquals(2, all.size)
+        assertEquals("exports.v = 1;", all["util.js"])
+
+        val byName = repo.loadScriptByName("UTIL.JS")
+        assertTrue(byName != null)
+        assertEquals("util.js", byName!!.first.name)
+        assertEquals("exports.v = 1;", byName.second)
+
+        val imported1 = repo.importScript("util.js", "// imported 1")
+        assertEquals("util_2.js", imported1.name)
+        assertEquals("// imported 1", repo.loadScript(imported1.id))
+
+        val imported2 = repo.importScript("/some/dir/../util", "// imported 2")
+        assertEquals("util_3.js", imported2.name)
+
+        val importedBlank = repo.importScript("...", "// blank")
+        assertEquals("imported.js", importedBlank.name)
+
+        val longName = "a".repeat(80) + ".js"
+        val importedLong = repo.importScript(longName, "// long 1")
+        assertTrue(importedLong.name.length <= ScriptRepository.MAX_SCRIPT_NAME_LENGTH)
+        val importedLongDup = repo.importScript(importedLong.name, "// long 2")
+        assertTrue(importedLongDup.name.length <= ScriptRepository.MAX_SCRIPT_NAME_LENGTH)
+        assertTrue(importedLongDup.name != importedLong.name)
+    }
 }

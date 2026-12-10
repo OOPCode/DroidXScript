@@ -28,6 +28,9 @@ class StorageBridgeModuleTest {
         assertEquals(
             setOf(
                 "device.getInfo",
+                "device.getBattery",
+                "device.getNetwork",
+                "device.getLocale",
                 "storage.get",
                 "storage.set",
                 "storage.remove",
