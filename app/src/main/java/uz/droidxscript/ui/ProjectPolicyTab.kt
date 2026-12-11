@@ -47,6 +47,12 @@ import uz.droidxscript.reflection.ReflectionAccessMode
 fun ProjectPolicyTab(
     projectName: String,
     policy: ProjectPolicy,
+    keepAlive: Boolean,
+    autoStartOnBoot: Boolean,
+    wakeLock: Boolean,
+    onSetKeepAlive: (Boolean) -> Unit,
+    onSetAutoStartOnBoot: (Boolean) -> Unit,
+    onSetWakeLock: (Boolean) -> Unit,
     onToggleReflectionMode: () -> Unit,
     onSetCapabilityEnabled: (BridgeCapability, Boolean) -> Unit,
     onAddAllowlistItem: (StrictAllowlistCategory, String) -> Unit,
@@ -128,6 +134,44 @@ fun ProjectPolicyTab(
                         }
                     }
                 }
+            }
+        }
+
+        Text(
+            text = "Background Execution Options",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+
+        Surface(
+            tonalElevation = 1.dp,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                PolicyOptionSwitchRow(
+                    title = "Keep Alive in Background",
+                    subtitle = "Stay running inside ForegroundService until explicitly stopped or lifecycle.keepAlive(false)",
+                    checked = keepAlive,
+                    onCheckedChange = onSetKeepAlive,
+                    testTag = "policy_keep_alive_switch",
+                )
+                HorizontalDivider(thickness = 0.5.dp)
+                PolicyOptionSwitchRow(
+                    title = "Auto-Start on Device Boot",
+                    subtitle = "Restart this project in the Background Engine on BOOT_COMPLETED",
+                    checked = autoStartOnBoot,
+                    onCheckedChange = onSetAutoStartOnBoot,
+                    testTag = "policy_autostart_switch",
+                )
+                HorizontalDivider(thickness = 0.5.dp)
+                PolicyOptionSwitchRow(
+                    title = "Acquire Partial Wake Lock",
+                    subtitle = "Keep CPU awake while this project is running in the background",
+                    checked = wakeLock,
+                    onCheckedChange = onSetWakeLock,
+                    testTag = "policy_wakelock_switch",
+                )
             }
         }
 
@@ -280,5 +324,40 @@ fun ProjectPolicyTab(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PolicyOptionSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag),
+        )
     }
 }

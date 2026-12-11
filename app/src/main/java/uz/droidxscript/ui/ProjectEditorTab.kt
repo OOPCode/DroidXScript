@@ -42,6 +42,7 @@ fun ProjectEditorTab(
     code: String,
     workspaceState: ProjectWorkspaceUiState,
     snapshot: RuntimeSnapshot,
+    isRunningInBackground: Boolean,
     latestConsoleEntry: ConsoleEntry?,
     showLatestOutputPreview: Boolean,
     onCodeChanged: (String) -> Unit,
@@ -50,6 +51,8 @@ fun ProjectEditorTab(
     onSaveClick: () -> Unit,
     onRunFileClick: () -> Unit,
     onRunEntryClick: () -> Unit,
+    onRunBackgroundClick: () -> Unit,
+    onStopBackgroundClick: () -> Unit,
     onStopClick: () -> Unit,
     onResetClick: () -> Unit,
     onOpenConsoleClick: () -> Unit,
@@ -230,6 +233,27 @@ fun ProjectEditorTab(
                 enabled = workspaceState.isActiveFileTextEditable && !workspaceState.isSwitching,
             ) {
                 Text("Save")
+            }
+
+            if (isRunningInBackground) {
+                Button(
+                    onClick = onStopBackgroundClick,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    modifier = Modifier.testTag("editor_run_bg_button"),
+                ) {
+                    Text("Stop BG")
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onRunBackgroundClick,
+                    enabled = !workspaceState.isSwitching,
+                    modifier = Modifier.testTag("editor_run_bg_button"),
+                ) {
+                    Text("Run BG")
+                }
             }
 
             if (snapshot.capabilities.canStopIsolate || snapshot.status == RuntimeStatus.EXECUTING) {

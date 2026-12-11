@@ -8,7 +8,7 @@ Combine AndroidX JavaScriptEngine and Android APIs to provide a standalone, gene
 
 ## Current Status
 
-**Phase 5 (Part 1) — Independent Projects, Per-Project Policy & Custom Strict Allowlist, Shared Multi-Isolate Core, Dedicated REPL & Side Panel UI** is implemented on top of Phases 1–4 and the decoupled **Reflection-based Android API Runtime**.
+**Phase 5 (Part 1 & Part 2) — Independent Projects, Per-Project Policy, Multi-Isolate Core, REPL, Side Panel UI, Resilient Background Execution Engine, JobScheduler & Maximal Permissions** is implemented on top of Phases 1–4 and the decoupled **Reflection-based Android API Runtime**.
 
 See [docs/PHASE1.md](docs/PHASE1.md) for the Phase 1 specification and [AGENTS.md](AGENTS.md) for development environment rules.
 
@@ -72,7 +72,23 @@ See [docs/PHASE1.md](docs/PHASE1.md) for the Phase 1 specification and [AGENTS.m
 - **Project files, arbitrary import, `.zip` archive & sharing (`ProjectArchiveManager`)**:
   - Import arbitrary files (`512 KiB` limit; auto-routed `.js` → `src/`, non-JS → `data/`), export individual files, export/import complete projects as `.droidx.zip` archives (with zip-slip & size guards), or share directly via Android `FileProvider` share sheet.
 - **Side Panel navigation (`ModalNavigationDrawer`) & dedicated REPL**:
-  - Left drawer switches between **Projects** (`Editor | Console | Policy | Files` inner tabs), **REPL** (independent interactive console with `↑`/`↓` command history, persistent `let`/`const`, and top-level `await`), and **Settings**.
+  - Left drawer switches between **Projects** (`Editor | Console | Policy | Files` inner tabs), **REPL** (independent interactive console with `↑`/`↓` command history, persistent `let`/`const`, and top-level `await`), **Background & Jobs**, **Permissions**, and **Settings**.
+
+### Phase 5 (Part 2) — Resilient Background Execution, JobScheduler, Notifications, Logs & Maximal Permissions
+- **Resilient Background Execution Engine (`uz.droidxscript.background`)**:
+  - `BackgroundExecutionManager` runs multiple project isolates concurrently on the shared `JavaScriptSandbox`, enforcing `maxConcurrentBackgroundIsolates` (default `4`, configurable `1..8`) and `backgroundHeapMb` (default `32 MiB`).
+  - `DroidXForegroundService` runs as `specialUse` + `START_STICKY`, displays active background projects with a **Stop All** action, and recovers persisted active projects via `ActiveBackgroundRegistry`.
+  - Per-project background flags (`keepAlive`, `autoStartOnBoot`, `wakeLock`) are configurable in the **Policy** tab; `BootReceiver` restarts `autoStartOnBoot` projects on `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED`, and opted-in projects acquire bounded `PARTIAL_WAKE_LOCK`s.
+- **Native Android `JobScheduler` (`ScriptJobService`, `JobSchedulerGateway`, `ScheduledJobStore`)**:
+  - Zero-dependency scheduling persisted across device reboots (`setPersisted(true)`) with one-shot delays, periodic intervals (`>= 15` minutes per Android OS constraints), network/charging conditions, and live `ENQUEUED`/`RUNNING`/`SUCCEEDED`/`FAILED` state tracking.
+- **New Bridge Modules (`droidx.notifications.*`, `droidx.lifecycle.*`, `droidx.scheduler.*`)**:
+  - `droidx.notifications.{show, cancel, cancelAll, areEnabled}` with Android 8+ channels and API 33+ `POST_NOTIFICATIONS` checks.
+  - `droidx.lifecycle.{getState, isBackground, keepAlive, onStop}` supporting background awareness, runtime keep-alive control, and 1.5s graceful shutdown hooks before isolate termination.
+  - `droidx.scheduler.{scheduleOnce, schedulePeriodic, list, cancel, cancelAll}` backed by `JobSchedulerGateway`.
+- **Persistent Run Logs & Background / Permissions UI (`ExecutionLogStore`, `PermissionCatalog`)**:
+  - `ExecutionLogStore` writes bounded per-project run logs (`filesDir/projects/<id>/logs/`, capped at 30 runs/project and `128 KiB`/run).
+  - **Background & Jobs** screen shows running background projects, quick-launch idle projects, scheduled jobs, and persistent log inspection.
+  - **Permissions** screen (`PermissionCatalog`) covers declared maximal power-user/sideload permissions (Normal, Runtime, Special Settings) with 1-tap runtime requests, Special Settings shortcuts, and **Battery / Doze Exemption** + OEM auto-start guidance.
 
 ### Reflection-based Android API Runtime (`droidx.android.*` & `droidx.permissions.*`)
 - **Decoupled reflection engine (`uz.droidxscript.reflection`)**: Pure Kotlin/Android reflection subsystem isolated from `androidx.javascriptengine.*`, `DroidXBridge`, `RuntimeManager`, `ScriptRepository`, and UI components, connected solely through `ReflectionBridgeModule` (`android.*` namespace).
@@ -98,8 +114,9 @@ See [docs/PHASE1.md](docs/PHASE1.md) for the Phase 1 specification and [AGENTS.m
 
 ## Architecture Overview
 
-- **`uz.droidxscript.MainApplication`**: Owns the process-scoped `ActivityProvider`, `PermissionCoordinator`, `UiCoordinator`, `AppSettingsStore`, `SandboxProvider`, `ProjectRepository`, `ProjectArchiveManager`, `ProjectRuntimeManager`, `ScriptStorageStore`, `TimerManager`, `ReflectionRuntime`, and legacy `ScriptRepository` / `WorkspaceFileStore` / `RuntimeManager`.
-- **`uz.droidxscript.platform`**: Lifecycle-aware `ActivityProvider`, serialized `PermissionCoordinator` (`ActivityResultContracts.RequestMultiplePermissions`), and `UiCoordinator` keeping UI/Activity delegates separated from `RuntimeManager` and `ReflectionRuntime`.
+- **`uz.droidxscript.MainApplication`**: Owns the process-scoped `ActivityProvider`, `PermissionCoordinator`, `UiCoordinator`, `AppSettingsStore`, `SandboxProvider`, `ProjectRepository`, `ProjectArchiveManager`, `ProjectRuntimeManager`, `BackgroundExecutionManager`, `ExecutionLogStore`, `LifecycleRegistry`, `NotificationGateway`, `ScheduledJobStore`, `SchedulerGateway`, `ActiveBackgroundRegistry`, `ScriptStorageStore`, `TimerManager`, `ReflectionRuntime`, and legacy `ScriptRepository` / `WorkspaceFileStore` / `RuntimeManager`.
+- **`uz.droidxscript.platform`**: Lifecycle-aware `ActivityProvider`, serialized `PermissionCoordinator` (`ActivityResultContracts.RequestMultiplePermissions`), `PermissionCatalog` (Doze/special/runtime/normal evaluator & settings launcher), and `UiCoordinator` keeping UI/Activity delegates separated from `RuntimeManager` and `ReflectionRuntime`.
+- **`uz.droidxscript.background`**: `BackgroundExecutionManager`, `DroidXForegroundService` (`specialUse` + `START_STICKY`), `BootReceiver`, `ScriptJobService` (`JobService`), `ExecutionLogStore`, `LifecycleRegistry`, `ActiveBackgroundRegistry`, and `ScheduledJobStore`.
 - **`uz.droidxscript.reflection`**: Decoupled Reflection-based Android API Runtime (`ReflectionRuntime`, `AccessController`, `ClassResolver`, `MethodResolver`, `InvocationEngine`, `TypeConverter`, `ObjectManager`, `AsyncCallbackHandler`, `AndroidCallbackAdapters`, `ReflectionModels`) supporting both global policy defaults and thread-scoped per-session policies.
 - **`uz.droidxscript.projects` & `uz.droidxscript.settings`**: Independent project workspaces, per-project `policy.json`, legacy migration, `.zip` archive export/import/sharing (`ProjectRepository`, `ProjectArchiveManager`, `ProjectModels`), and persisted multi-isolate settings (`AppSettingsStore`).
 - **`uz.droidxscript.runtime`**:
@@ -110,11 +127,11 @@ See [docs/PHASE1.md](docs/PHASE1.md) for the Phase 1 specification and [AGENTS.m
   - `ScriptExecutor`: Evaluates sync scripts natively, adapts top-level `await` scripts cleanly via async execution plans (`async_expression`, `async_split`, `async_raw`), and normalizes return values and exceptions into `ExecutionResult`.
 - **`uz.droidxscript.bridge`**:
   - `DroidXBridge`: Bidirectional `MessagePort` channel (`droidx_bridge`) bound immutably to the active `scriptId`/`projectId`, `sessionId`, and `capabilityChecker`, supporting Host → JS `event` forwarding (`callback`, `timer`), enforcing `MAX_MESSAGE_BYTES`, and releasing session handles on close.
-  - `BridgeModule` / `BridgeDispatcher`: Explicit method allowlist router parameterized by `BridgeContext` (`DeviceBridgeModule`, `StorageBridgeModule`, `ReflectionBridgeModule`, `PermissionBridgeModule`, `TimerBridgeModule`, `HttpBridgeModule`, `FsBridgeModule`, `ClipboardBridgeModule`, `UiBridgeModule`, `CryptoBridgeModule`, `ModuleBridgeModule`).
+  - `BridgeModule` / `BridgeDispatcher`: Explicit 14-module method allowlist router parameterized by `BridgeContext` (`DeviceBridgeModule`, `StorageBridgeModule`, `ReflectionBridgeModule`, `PermissionBridgeModule`, `TimerBridgeModule`, `HttpBridgeModule`, `FsBridgeModule`, `ClipboardBridgeModule`, `UiBridgeModule`, `CryptoBridgeModule`, `NotificationBridgeModule`, `LifecycleBridgeModule`, `SchedulerBridgeModule`, `ModuleBridgeModule`), assembled via `BridgeDispatcherFactory`.
   - `BridgeMessage` (`BridgeProtocol`): Strict JSON-RPC request/response and console-event validator.
 - **`uz.droidxscript.storage`**: `ScriptStorageStore` (per-project/per-script `filesDir/storage/<id>.json`) and `WorkspaceFileStore` (per-project `data/` isolation and legacy `filesDir/workspace/`).
 - **`uz.droidxscript.scripts.ScriptRepository`**: Legacy workspace store retained for compatibility and automatic migration into `Default`.
-- **`uz.droidxscript.ui`**: Material 3 Compose Side Panel (`AppDrawerContent`), top status/mode/overflow header (`MainScreen`), inner project tabs (`ProjectEditorTab`, `ProjectConsoleTab`, `ProjectPolicyTab`, `ProjectFilesTab`), dedicated `ReplScreen`, `SettingsScreen`, shared `ConsoleOutputPane`, and CRUD/script dialogs (`MainActivity`, `MainViewModel`, `ScriptDialogs`).
+- **`uz.droidxscript.ui`**: Material 3 Compose Side Panel (`AppDrawerContent`), top status/mode/overflow header (`MainScreen`), inner project tabs (`ProjectEditorTab`, `ProjectConsoleTab`, `ProjectPolicyTab`, `ProjectFilesTab`), dedicated `ReplScreen`, `BackgroundScreen`, `PermissionsScreen`, `SettingsScreen`, shared `ConsoleOutputPane`, and CRUD/script dialogs (`MainActivity`, `MainViewModel`, `ScriptDialogs`).
 
 ## Remote Build and Device Testing
 
@@ -179,4 +196,5 @@ adb shell am start -n uz.droidxscript/.MainActivity
 - **Result adaptation on single-line multi-statement scripts**: Putting a declaration and trailing expression on a single line (e.g., `let a = 1; a + 2;`) falls back to raw evaluation so native `let`/`const` semantics remain intact, which yields no return value; placing the final expression on its own line returns the value.
 - **Public Android API & permission boundaries**: Reflection invokes public constructors, methods, and fields only (no `setAccessible(true)` or hidden API bypasses), enforces the host `AccessController` policy (`FULL_HOST_ACCESS` host-survival blocks or `STRICT` allowlists), and remains bound by the app's manifest and runtime permissions (`SecurityException` maps to `PERMISSION_DENIED`).
 - **Handle, callback, and collection bounds**: Sessions are capped at `512` active handles and `64` active callbacks, converted collections/maps are capped at `512` items (`65536` bytes for `byte[]` handles), bridge messages remain bounded at 1 MiB (`MAX_MESSAGE_BYTES`), and Java abstract callbacks without a custom Kotlin adapter (beyond interface proxies, `BroadcastReceiver`, and `ConnectivityManager.NetworkCallback`) require concrete adapter classes.
-- **No Node.js, DOM, ES `import`/`export`, or background services**: Browser globals (`window`, `document`), Node core built-ins (`process`, Node `fs`/`path`), static ES module `import`/`export` syntax, and Phase 5 background services remain out of scope for this phase.
+- **Android OS background survival boundaries**: Non-root Android apps cannot override OS-level `Force Stop`, aggressive vendor OEM battery killers (MIUI/ColorOS/OneUI/XOS), or strict `JobScheduler` throttling (`>= 15` min periodic minimum); enabling Doze exemption and OEM auto-start/Recents lock improves real-world survival, while `BOOT_COMPLETED` restarts require a `RECEIVE_BOOT_COMPLETED`-eligible install.
+- **No Node.js, DOM, or ES `import`/`export`**: Browser globals (`window`, `document`), Node core built-ins (`process`, Node `fs`/`path`), and static ES module `import`/`export` syntax remain out of scope (CommonJS `require(...)` and `await droidx.require(...)` are supported).

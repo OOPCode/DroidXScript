@@ -6,6 +6,7 @@ import androidx.concurrent.futures.await
 import androidx.javascriptengine.JavaScriptSandbox
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 
 /**
  * Owns the single process-wide [JavaScriptSandbox] connection and detected [RuntimeCapabilities]
@@ -35,7 +36,9 @@ class SandboxProvider(
         if (existing != null) {
             return@withLock existing to capabilities
         }
-        val connected = JavaScriptSandbox.createConnectedInstanceAsync(appContext).await()
+        val connected = withTimeout(SANDBOX_CONNECT_TIMEOUT_MS) {
+            JavaScriptSandbox.createConnectedInstanceAsync(appContext).await()
+        }
         val caps = probeCapabilities(connected)
         synchronized(closeLock) {
             sandbox = connected
@@ -69,6 +72,7 @@ class SandboxProvider(
 
     companion object {
         private const val TAG = "DroidXSandbox"
+        private const val SANDBOX_CONNECT_TIMEOUT_MS = 10_000L
 
         fun probeCapabilities(jsSandbox: JavaScriptSandbox): RuntimeCapabilities {
             return RuntimeCapabilities(

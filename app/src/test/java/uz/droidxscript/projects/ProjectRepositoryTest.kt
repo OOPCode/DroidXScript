@@ -124,5 +124,30 @@ class ProjectRepositoryTest {
         repo.deleteProject(dup.id)
         repo.deleteProject(proj.id)
         assertEquals(1, repo.listProjects().size)
+
+        // Background config persistence
+        val bgUpdated = repo.updateBackgroundConfig(
+            projectId = ProjectRepository.DEFAULT_PROJECT_ID,
+            keepAlive = true,
+            autoStartOnBoot = true,
+            wakeLock = true,
+        )
+        assertTrue(bgUpdated.keepAlive)
+        assertTrue(bgUpdated.autoStartOnBoot)
+        assertTrue(bgUpdated.wakeLock)
+        val reloaded = repo.getProject(ProjectRepository.DEFAULT_PROJECT_ID)
+        assertTrue(reloaded.keepAlive && reloaded.autoStartOnBoot && reloaded.wakeLock)
+
+        // Policy v1 -> v2 upgrade enables newly introduced capabilities automatically
+        val v1Json = JSONObject()
+            .put("version", 1)
+            .put("reflectionMode", ReflectionAccessMode.STRICT.name)
+            .put("enabledCapabilities", JSONArray(listOf(BridgeCapability.DEVICE.name)))
+        val upgraded = ProjectPolicy.fromJson(v1Json)
+        assertTrue(upgraded.isNamespaceAllowed("device"))
+        assertTrue(upgraded.isNamespaceAllowed("notifications"))
+        assertTrue(upgraded.isNamespaceAllowed("lifecycle"))
+        assertTrue(upgraded.isNamespaceAllowed("scheduler"))
+        assertFalse(upgraded.isNamespaceAllowed("http"))
     }
 }

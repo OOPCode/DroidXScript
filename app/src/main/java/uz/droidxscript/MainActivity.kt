@@ -20,6 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import uz.droidxscript.projects.ProjectFileArea
+import uz.droidxscript.ui.AppSection
 import uz.droidxscript.ui.MainScreen
 import uz.droidxscript.ui.MainViewModel
 import uz.droidxscript.ui.ScriptUiDialogHost
@@ -79,6 +80,7 @@ class MainActivity : ComponentActivity() {
         app.activityProvider.attach(this)
         app.permissionCoordinator.attach(this, permissionLauncher)
         mainViewModel = ViewModelProvider(this, MainViewModel.factory(app))[MainViewModel::class.java]
+        handleNavigationIntent(intent)
 
         setContent {
             DroidXScriptTheme {
@@ -100,6 +102,12 @@ class MainActivity : ComponentActivity() {
                     val replConsole by mainViewModel.replConsole.collectAsState()
                     val appSettings by mainViewModel.appSettings.collectAsState()
                     val sandboxCapabilities by mainViewModel.sandboxCapabilities.collectAsState()
+                    val backgroundState by mainViewModel.backgroundState.collectAsState()
+                    val scheduledJobs by mainViewModel.scheduledJobs.collectAsState()
+                    val recentRunLogs by mainViewModel.recentRunLogs.collectAsState()
+                    val selectedLogText by mainViewModel.selectedLogText.collectAsState()
+                    val permissionItems by mainViewModel.permissionItems.collectAsState()
+                    val isIgnoringBatteryOptimizations by mainViewModel.isIgnoringBatteryOptimizations.collectAsState()
                     val scriptUiDialog by app.uiCoordinator.activeDialog.collectAsState()
 
                     MainScreen(
@@ -117,6 +125,12 @@ class MainActivity : ComponentActivity() {
                         replConsole = replConsole,
                         appSettings = appSettings,
                         sandboxCapabilities = sandboxCapabilities,
+                        backgroundState = backgroundState,
+                        scheduledJobs = scheduledJobs,
+                        recentRunLogs = recentRunLogs,
+                        selectedLogText = selectedLogText,
+                        permissionItems = permissionItems,
+                        isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
                         onSelectSection = mainViewModel::selectSection,
                         onSelectProjectTab = mainViewModel::selectProjectTab,
                         onSelectProject = mainViewModel::selectProject,
@@ -152,6 +166,19 @@ class MainActivity : ComponentActivity() {
                         onSaveClick = mainViewModel::saveActiveFile,
                         onRunFileClick = mainViewModel::runActiveFile,
                         onRunEntryClick = mainViewModel::runEntryPoint,
+                        onRunBackgroundClick = mainViewModel::runActiveProjectInBackground,
+                        onStopBackgroundProjectClick = mainViewModel::stopBackgroundProject,
+                        onStartBackgroundProjectClick = mainViewModel::startProjectInBackground,
+                        onStopAllBackgroundClick = mainViewModel::stopAllBackgroundProjects,
+                        onSetProjectBackgroundConfig = mainViewModel::updateActiveProjectBackgroundConfig,
+                        onScheduleJob = mainViewModel::scheduleJobFromUi,
+                        onCancelScheduledJob = mainViewModel::cancelScheduledJob,
+                        onRefreshBackgroundClick = mainViewModel::refreshBackgroundData,
+                        onOpenRunLog = mainViewModel::openRunLog,
+                        onCloseRunLog = mainViewModel::closeRunLog,
+                        onClearProjectLogs = mainViewModel::clearLogsForProject,
+                        onRequestRuntimePermission = mainViewModel::requestRuntimePermission,
+                        onRefreshPermissionsClick = mainViewModel::refreshPermissions,
                         onStopProjectClick = mainViewModel::stopActiveProject,
                         onResetProjectClick = mainViewModel::resetActiveProject,
                         onClearProjectConsoleClick = mainViewModel::clearActiveProjectConsole,
@@ -327,6 +354,28 @@ class MainActivity : ComponentActivity() {
         return out.toByteArray()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (::mainViewModel.isInitialized) {
+            handleNavigationIntent(intent)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::mainViewModel.isInitialized) {
+            mainViewModel.refreshPermissions()
+            mainViewModel.refreshBackgroundData()
+        }
+    }
+
+    private fun handleNavigationIntent(intent: Intent?) {
+        if (intent?.getStringExtra(EXTRA_OPEN_SECTION) == SECTION_EXTRA_BACKGROUND) {
+            mainViewModel.selectSection(AppSection.BACKGROUND)
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         if (::mainViewModel.isInitialized) {
@@ -344,5 +393,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val MAX_IMPORT_FILE_BYTES = 512 * 1024
+        const val EXTRA_OPEN_SECTION = "open_section"
+        const val SECTION_EXTRA_BACKGROUND = "BACKGROUND"
     }
 }

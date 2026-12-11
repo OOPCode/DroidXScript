@@ -75,7 +75,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            text = "Default 4 (allowed 1..8) for concurrent background projects (used by Part 2 Background Engine)",
+                            text = "Default 4 (allowed 1..8) enforced by the Background Execution Engine",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

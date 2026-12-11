@@ -4,20 +4,15 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import uz.droidxscript.background.LifecycleController
+import uz.droidxscript.background.LifecycleRegistry
+import uz.droidxscript.bridge.AndroidNotificationGateway
 import uz.droidxscript.bridge.BridgeDispatcher
-import uz.droidxscript.bridge.ClipboardBridgeModule
-import uz.droidxscript.bridge.CryptoBridgeModule
 import uz.droidxscript.bridge.DeviceApiHandler
-import uz.droidxscript.bridge.DeviceBridgeModule
-import uz.droidxscript.bridge.FsBridgeModule
-import uz.droidxscript.bridge.HttpBridgeModule
-import uz.droidxscript.bridge.ModuleBridgeModule
-import uz.droidxscript.bridge.ModuleSourceProvider
-import uz.droidxscript.bridge.PermissionBridgeModule
-import uz.droidxscript.bridge.ReflectionBridgeModule
-import uz.droidxscript.bridge.StorageBridgeModule
-import uz.droidxscript.bridge.TimerBridgeModule
-import uz.droidxscript.bridge.UiBridgeModule
+import uz.droidxscript.bridge.JobSchedulerGateway
+import uz.droidxscript.bridge.NotificationGateway
+import uz.droidxscript.bridge.SchedulerGateway
+import uz.droidxscript.background.ScheduledJobStore
 import uz.droidxscript.platform.PermissionCoordinator
 import uz.droidxscript.platform.UiCoordinator
 import uz.droidxscript.projects.ProjectPolicy
@@ -45,6 +40,13 @@ class ProjectRuntimeManager(
     private val uiCoordinator: UiCoordinator,
     permissionCoordinator: PermissionCoordinator,
     deviceApiHandler: DeviceApiHandler = DeviceApiHandler(context.applicationContext),
+    notificationGateway: NotificationGateway = AndroidNotificationGateway(context.applicationContext),
+    lifecycleController: LifecycleController = LifecycleRegistry(),
+    schedulerGateway: SchedulerGateway = JobSchedulerGateway(
+        context = context.applicationContext,
+        projectRepository = projectRepository,
+        scheduledJobStore = ScheduledJobStore(context.applicationContext.filesDir),
+    ),
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
 ) {
     private val appContext = context.applicationContext
@@ -62,47 +64,20 @@ class ProjectRuntimeManager(
     )
     val replPolicy: StateFlow<ProjectPolicy> = _replPolicy.asStateFlow()
 
-    private val bridgeDispatcher = BridgeDispatcher(
-        listOf(
-            DeviceBridgeModule(deviceApiHandler),
-            StorageBridgeModule(storageStore),
-            ReflectionBridgeModule(reflectionRuntime),
-            PermissionBridgeModule(permissionCoordinator),
-            TimerBridgeModule(timerManager),
-            HttpBridgeModule(),
-            FsBridgeModule { bridgeCtx ->
-                if (bridgeCtx.scriptId == REPL_OWNER_ID) {
-                    replFileStore
-                } else {
-                    projectRepository.fileStoreForProject(bridgeCtx.scriptId)
-                }
-            },
-            ClipboardBridgeModule(appContext),
-            UiBridgeModule(uiCoordinator),
-            CryptoBridgeModule(),
-            ModuleBridgeModule(
-                sourceProvider = object : ModuleSourceProvider {
-                    override suspend fun listModules(ownerId: String): List<String> {
-                        if (ownerId == REPL_OWNER_ID) return emptyList()
-                        return projectRepository.listFiles(ownerId, uz.droidxscript.projects.ProjectFileArea.SRC)
-                            .map { it.relativePath }
-                    }
-
-                    override suspend fun loadSource(ownerId: String, candidatePath: String): Pair<String, String>? {
-                        if (ownerId == REPL_OWNER_ID) return null
-                        return projectRepository.loadSourceFileByName(ownerId, candidatePath)
-                    }
-
-                    override fun workspaceFileStore(ownerId: String): WorkspaceFileStore {
-                        return if (ownerId == REPL_OWNER_ID) {
-                            replFileStore
-                        } else {
-                            projectRepository.fileStoreForProject(ownerId)
-                        }
-                    }
-                }
-            ),
-        )
+    private val bridgeDispatcher: BridgeDispatcher = BridgeDispatcherFactory.create(
+        appContext = appContext,
+        projectRepository = projectRepository,
+        storageStore = storageStore,
+        reflectionRuntime = reflectionRuntime,
+        timerManager = timerManager,
+        uiCoordinator = uiCoordinator,
+        permissionCoordinator = permissionCoordinator,
+        deviceApiHandler = deviceApiHandler,
+        notificationGateway = notificationGateway,
+        lifecycleController = lifecycleController,
+        schedulerGateway = schedulerGateway,
+        replFileStore = replFileStore,
+        replOwnerId = REPL_OWNER_ID,
     )
 
     val replSession: IsolateSession = IsolateSession(

@@ -64,6 +64,7 @@ class UiAndActivityIntegrationTest {
         val defaultPolicy = ProjectPolicy(reflectionMode = ReflectionAccessMode.FULL_HOST_ACCESS)
         app.projectRepository.savePolicy(ProjectRepository.DEFAULT_PROJECT_ID, defaultPolicy)
         app.projectRuntimeManager.applyProjectPolicy(ProjectRepository.DEFAULT_PROJECT_ID, defaultPolicy)
+        defaultProjectSession().initialize()
         composeRule.waitUntil(timeoutMillis = 15_000) {
             defaultProjectSession().snapshot.value.status == RuntimeStatus.READY
         }
@@ -264,6 +265,58 @@ class UiAndActivityIntegrationTest {
                         "ui_test_helper.js",
                     )
                 }
+            }
+        }
+    }
+
+    @Test
+    fun drawerNavigation_backgroundAndPermissionsAndPolicyBgSwitchesWork() {
+        val originalKeepAlive = runBlocking {
+            app.projectRepository.getProject(ProjectRepository.DEFAULT_PROJECT_ID).keepAlive
+        }
+        try {
+            // 1. Open Side Panel -> Background & Jobs
+            composeRule.onNodeWithTag("drawer_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                composeRule.onAllNodesWithText("Background & Jobs").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("drawer_nav_background").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                composeRule.onAllNodesWithText("Background Engine").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("bg_active_count").assertIsDisplayed()
+
+            // 2. Open Side Panel -> Permissions
+            composeRule.onNodeWithTag("drawer_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                composeRule.onAllNodesWithText("Permissions").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("drawer_nav_permissions").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                composeRule.onAllNodesWithText("Background Survival & Battery").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("permissions_filter_runtime").performClick()
+            composeRule.onNodeWithTag("permissions_filter_special").performClick()
+
+            // 3. Back to Projects -> Policy -> toggle keep-alive switch persists to repository
+            composeRule.onNodeWithTag("drawer_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                composeRule.onAllNodesWithText("Projects").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("drawer_nav_projects").performClick()
+            composeRule.onNodeWithTag("project_tab_policy").performClick()
+            composeRule.onNodeWithTag("policy_keep_alive_switch").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runBlocking {
+                    app.projectRepository.getProject(ProjectRepository.DEFAULT_PROJECT_ID).keepAlive != originalKeepAlive
+                }
+            }
+        } finally {
+            runBlocking {
+                app.projectRepository.updateBackgroundConfig(
+                    ProjectRepository.DEFAULT_PROJECT_ID,
+                    keepAlive = originalKeepAlive,
+                )
             }
         }
     }

@@ -23,6 +23,9 @@ enum class BridgeCapability(
     TIME("time", "Timers & Sleep", "setTimeout, setInterval, sleep, timestamps"),
     MODULES("modules", "Module Loader", "Load project modules via require / droidx.require"),
     PERMISSIONS("permissions", "Android Permissions", "Check and request runtime permissions"),
+    NOTIFICATIONS("notifications", "Notifications", "Post and manage Android notifications via droidx.notifications.*"),
+    LIFECYCLE("lifecycle", "Background Lifecycle", "Inspect background state, keep-alive, and onStop hooks"),
+    SCHEDULER("scheduler", "Job Scheduler", "Schedule one-shot and periodic JobScheduler jobs via droidx.scheduler.*"),
     ANDROID_REFLECTION("android", "Android API Reflection", "Direct access to Android/JVM APIs via droidx.android.*");
 
     companion object {
@@ -164,12 +167,19 @@ data class ProjectPolicy(
         .put("strictAllowlist", strictAllowlist.toJson())
 
     companion object {
-        const val POLICY_SCHEMA_VERSION = 1
+        const val POLICY_SCHEMA_VERSION = 2
+
+        private val V2_ADDED_CAPABILITIES = setOf(
+            BridgeCapability.NOTIFICATIONS,
+            BridgeCapability.LIFECYCLE,
+            BridgeCapability.SCHEDULER,
+        )
 
         fun defaultWithMode(mode: ReflectionAccessMode): ProjectPolicy = ProjectPolicy(reflectionMode = mode)
 
         fun fromJson(json: JSONObject?): ProjectPolicy {
             if (json == null) return ProjectPolicy()
+            val schemaVersion = json.optInt("version", 1)
             val modeName = json.optString("reflectionMode", ReflectionAccessMode.FULL_HOST_ACCESS.name)
             val mode = runCatching { ReflectionAccessMode.valueOf(modeName) }
                 .getOrDefault(ReflectionAccessMode.FULL_HOST_ACCESS)
@@ -184,6 +194,9 @@ data class ProjectPolicy(
                         val name = arr.optString(i, "").trim()
                         val cap = BridgeCapability.entries.firstOrNull { it.name == name || it.namespace == name }
                         if (cap != null) parsed.add(cap)
+                    }
+                    if (schemaVersion < POLICY_SCHEMA_VERSION) {
+                        parsed.addAll(V2_ADDED_CAPABILITIES)
                     }
                     parsed
                 }

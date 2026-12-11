@@ -1,9 +1,15 @@
 package uz.droidxscript.ui
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -23,6 +29,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uz.droidxscript.MainApplication
+import uz.droidxscript.background.BackgroundExecutionManager
+import uz.droidxscript.background.BackgroundRuntimeState
+import uz.droidxscript.background.ExecutionLogStore
+import uz.droidxscript.background.ExecutionRunSummary
+import uz.droidxscript.background.ExecutionTrigger
+import uz.droidxscript.background.ScheduledJobRecord
+import uz.droidxscript.bridge.SchedulerGateway
+import uz.droidxscript.platform.PermissionCatalog
+import uz.droidxscript.platform.PermissionCoordinator
+import uz.droidxscript.platform.PermissionStatusItem
 import uz.droidxscript.projects.BridgeCapability
 import uz.droidxscript.projects.CustomStrictAllowlist
 import uz.droidxscript.projects.ProjectArchiveManager
@@ -49,6 +65,8 @@ import java.io.OutputStream
 enum class AppSection(val title: String) {
     PROJECTS("Projects"),
     REPL("REPL"),
+    BACKGROUND("Background & Jobs"),
+    PERMISSIONS("Permissions"),
     SETTINGS("Settings"),
 }
 
@@ -65,6 +83,9 @@ data class ProjectWorkspaceUiState(
     val activeProjectName: String = ProjectRepository.DEFAULT_PROJECT_NAME,
     val activeEntryPoint: String = ProjectMetadata.DEFAULT_ENTRY_POINT,
     val isActiveProjectDefault: Boolean = true,
+    val activeKeepAlive: Boolean = false,
+    val activeAutoStartOnBoot: Boolean = false,
+    val activeWakeLock: Boolean = false,
     val activePolicy: ProjectPolicy = ProjectPolicy(),
     val srcFiles: List<ProjectFileEntry> = emptyList(),
     val dataFiles: List<ProjectFileEntry> = emptyList(),
@@ -78,16 +99,22 @@ data class ProjectWorkspaceUiState(
 
 /**
  * Coordinates independent Project workspaces, per-project policies, dedicated REPL state,
- * global runtime settings, and archive import/export with per-project console isolation.
+ * Background Execution Engine, JobScheduler scheduling, Android Permissions, global runtime settings,
+ * and archive import/export.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
+    private val appContext: Context,
     private val projectRuntimeManager: ProjectRuntimeManager,
     private val projectRepository: ProjectRepository,
     private val projectArchiveManager: ProjectArchiveManager,
     private val scriptStorageStore: ScriptStorageStore,
     private val appSettingsStore: AppSettingsStore,
     private val sandboxProvider: SandboxProvider,
+    private val backgroundExecutionManager: BackgroundExecutionManager,
+    private val schedulerGateway: SchedulerGateway,
+    private val executionLogStore: ExecutionLogStore,
+    private val permissionCoordinator: PermissionCoordinator,
 ) : ViewModel() {
 
     private val _activeSection = MutableStateFlow(AppSection.PROJECTS)
@@ -136,6 +163,25 @@ class MainViewModel(
     val replConsole: StateFlow<List<ConsoleEntry>> = projectRuntimeManager.replSession.consoleEntries
     val replPolicy: StateFlow<ProjectPolicy> = projectRuntimeManager.replPolicy
 
+    val backgroundState: StateFlow<BackgroundRuntimeState> = backgroundExecutionManager.state
+
+    private val _scheduledJobs = MutableStateFlow<List<ScheduledJobRecord>>(emptyList())
+    val scheduledJobs: StateFlow<List<ScheduledJobRecord>> = _scheduledJobs.asStateFlow()
+
+    private val _recentRunLogs = MutableStateFlow<List<ExecutionRunSummary>>(emptyList())
+    val recentRunLogs: StateFlow<List<ExecutionRunSummary>> = _recentRunLogs.asStateFlow()
+
+    private val _selectedLogText = MutableStateFlow<Pair<ExecutionRunSummary, String>?>(null)
+    val selectedLogText: StateFlow<Pair<ExecutionRunSummary, String>?> = _selectedLogText.asStateFlow()
+
+    private val _permissionItems = MutableStateFlow(PermissionCatalog.evaluateAll(appContext))
+    val permissionItems: StateFlow<List<PermissionStatusItem>> = _permissionItems.asStateFlow()
+
+    private val _isIgnoringBatteryOptimizations = MutableStateFlow(
+        PermissionCatalog.isIgnoringBatteryOptimizations(appContext)
+    )
+    val isIgnoringBatteryOptimizations: StateFlow<Boolean> = _isIgnoringBatteryOptimizations.asStateFlow()
+
     val activeHeaderSnapshot: StateFlow<RuntimeSnapshot> = combine(
         _activeSection,
         activeProjectSnapshot,
@@ -143,7 +189,7 @@ class MainViewModel(
     ) { section, projSnap, replSnap ->
         when (section) {
             AppSection.REPL -> replSnap
-            AppSection.PROJECTS, AppSection.SETTINGS -> projSnap
+            AppSection.PROJECTS, AppSection.BACKGROUND, AppSection.PERMISSIONS, AppSection.SETTINGS -> projSnap
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, RuntimeSnapshot())
 
@@ -156,7 +202,7 @@ class MainViewModel(
         when (section) {
             AppSection.PROJECTS -> ws.activePolicy.reflectionMode
             AppSection.REPL -> replPol.reflectionMode
-            AppSection.SETTINGS -> settings.defaultReflectionMode
+            AppSection.BACKGROUND, AppSection.PERMISSIONS, AppSection.SETTINGS -> settings.defaultReflectionMode
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, appSettingsStore.settings.value.defaultReflectionMode)
 
@@ -188,16 +234,26 @@ class MainViewModel(
         viewModelScope.launch {
             projectRuntimeManager.sessionForProject(ProjectRepository.DEFAULT_PROJECT_ID).initialize()
         }
+        viewModelScope.launch {
+            backgroundExecutionManager.state.collect {
+                refreshBackgroundData()
+            }
+        }
     }
 
     fun selectSection(section: AppSection) {
         _activeSection.value = section
-        if (section == AppSection.REPL &&
-            projectRuntimeManager.replSession.snapshot.value.status == RuntimeStatus.UNINITIALIZED
-        ) {
-            viewModelScope.launch {
-                projectRuntimeManager.replSession.initialize()
+        when (section) {
+            AppSection.REPL -> {
+                if (projectRuntimeManager.replSession.snapshot.value.status == RuntimeStatus.UNINITIALIZED) {
+                    viewModelScope.launch {
+                        projectRuntimeManager.replSession.initialize()
+                    }
+                }
             }
+            AppSection.BACKGROUND -> refreshBackgroundData()
+            AppSection.PERMISSIONS -> refreshPermissions()
+            AppSection.PROJECTS, AppSection.SETTINGS -> Unit
         }
     }
 
@@ -544,6 +600,13 @@ class MainViewModel(
             )
             return
         }
+        if (backgroundExecutionManager.isProjectRunning(active.id)) {
+            _dialogState.value = WorkspaceDialogState.DeleteProject(
+                project = active,
+                error = "Stop background execution before deleting this project",
+            )
+            return
+        }
 
         viewModelScope.launch {
             workspaceMutex.withLock {
@@ -553,6 +616,8 @@ class MainViewModel(
                 try {
                     projectRuntimeManager.closeProjectSession(active.id)
                     withContext(NonCancellable) {
+                        runCatching { schedulerGateway.cancelAllForProject(active.id) }
+                        runCatching { executionLogStore.clearProjectLogs(active.id) }
                         scriptStorageStore.deleteStorage(active.id)
                         projectRepository.deleteProject(active.id)
                     }
@@ -872,7 +937,7 @@ class MainViewModel(
                 projectRuntimeManager.setReplReflectionMode(next)
                 _workspaceState.update { it.copy(feedbackMessage = "REPL mode: ${next.name}") }
             }
-            AppSection.SETTINGS -> {
+            AppSection.BACKGROUND, AppSection.PERMISSIONS, AppSection.SETTINGS -> {
                 val cur = appSettings.value.defaultReflectionMode
                 val next = if (cur == ReflectionAccessMode.FULL_HOST_ACCESS) {
                     ReflectionAccessMode.STRICT
@@ -937,6 +1002,7 @@ class MainViewModel(
     ) {
         val projectId = _workspaceState.value.activeProjectId
         projectRuntimeManager.applyProjectPolicy(projectId, nextPolicy)
+        backgroundExecutionManager.applyProjectPolicy(projectId, nextPolicy)
         _workspaceState.update {
             it.copy(
                 activePolicy = nextPolicy,
@@ -1032,6 +1098,225 @@ class MainViewModel(
         appSettingsStore.setDefaultReflectionMode(mode)
     }
 
+    // ---- Background Execution, Scheduling, Logs & Permissions ----
+
+    fun runActiveProjectInBackground() {
+        val projectId = _workspaceState.value.activeProjectId
+        viewModelScope.launch {
+            workspaceMutex.withLock {
+                if (!flushPendingSaveLocked()) return@withLock
+            }
+            startProjectInBackgroundInternal(projectId)
+        }
+    }
+
+    fun startProjectInBackground(projectId: String) {
+        viewModelScope.launch {
+            if (_workspaceState.value.activeProjectId == projectId) {
+                workspaceMutex.withLock {
+                    flushPendingSaveLocked()
+                }
+            }
+            startProjectInBackgroundInternal(projectId)
+        }
+    }
+
+    private suspend fun startProjectInBackgroundInternal(projectId: String) {
+        runCatching {
+            backgroundExecutionManager.startProject(
+                projectId = projectId,
+                trigger = ExecutionTrigger.BACKGROUND_SERVICE,
+                ensureForegroundService = true,
+            )
+        }.onSuccess { active ->
+            refreshBackgroundData()
+            _workspaceState.update { it.copy(feedbackMessage = "Running '${active.projectName}' in background") }
+        }.onFailure { err ->
+            _workspaceState.update { it.copy(feedbackMessage = err.message ?: "Unable to start background project") }
+        }
+    }
+
+    fun stopBackgroundProject(projectId: String) {
+        viewModelScope.launch {
+            backgroundExecutionManager.stopProject(projectId, reason = "user_stop", removeFromRegistry = true)
+            refreshBackgroundData()
+            _workspaceState.update { it.copy(feedbackMessage = "Stopped background project") }
+        }
+    }
+
+    fun stopAllBackgroundProjects() {
+        viewModelScope.launch {
+            backgroundExecutionManager.stopAll(reason = "user_stop_all")
+            refreshBackgroundData()
+            _workspaceState.update { it.copy(feedbackMessage = "Stopped all background projects") }
+        }
+    }
+
+    fun updateActiveProjectBackgroundConfig(
+        keepAlive: Boolean? = null,
+        autoStartOnBoot: Boolean? = null,
+        wakeLock: Boolean? = null,
+    ) {
+        val projectId = _workspaceState.value.activeProjectId
+        viewModelScope.launch {
+            workspaceMutex.withLock {
+                runCatching {
+                    val updated = projectRepository.updateBackgroundConfig(
+                        projectId = projectId,
+                        keepAlive = keepAlive,
+                        autoStartOnBoot = autoStartOnBoot,
+                        wakeLock = wakeLock,
+                    )
+                    val projects = projectRepository.listProjects()
+                    if (_workspaceState.value.activeProjectId == projectId) {
+                        _workspaceState.update {
+                            it.copy(
+                                projects = projects,
+                                activeKeepAlive = updated.keepAlive,
+                                activeAutoStartOnBoot = updated.autoStartOnBoot,
+                                activeWakeLock = updated.wakeLock,
+                                feedbackMessage = "Updated background settings for ${updated.name}",
+                            )
+                        }
+                    } else {
+                        _workspaceState.update { it.copy(projects = projects) }
+                    }
+                }.onFailure { err ->
+                    _workspaceState.update { it.copy(feedbackMessage = "Failed saving background config: ${err.message}") }
+                }
+            }
+        }
+    }
+
+    fun scheduleJobFromUi(
+        projectId: String,
+        jobId: String,
+        isPeriodic: Boolean,
+        intervalMinutes: Long,
+        delaySeconds: Long,
+        requiresNetwork: Boolean,
+        requiresCharging: Boolean,
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                val cleanJobId = jobId.trim().ifBlank { "job-${System.currentTimeMillis() % 100000}" }
+                if (isPeriodic) {
+                    require(intervalMinutes >= 15L) { "Periodic jobs require at least 15 minutes" }
+                    schedulerGateway.schedulePeriodic(
+                        projectId = projectId,
+                        jobId = cleanJobId,
+                        intervalMinutes = intervalMinutes,
+                        requiresNetwork = requiresNetwork,
+                        requiresCharging = requiresCharging,
+                    )
+                } else {
+                    require(delaySeconds >= 0L) { "Delay seconds cannot be negative" }
+                    schedulerGateway.scheduleOnce(
+                        projectId = projectId,
+                        jobId = cleanJobId,
+                        delaySeconds = delaySeconds,
+                        requiresNetwork = requiresNetwork,
+                        requiresCharging = requiresCharging,
+                    )
+                }
+            }.onSuccess { rec ->
+                refreshBackgroundData()
+                _workspaceState.update { it.copy(feedbackMessage = "Scheduled job '${rec.jobId}' for ${rec.projectName}") }
+            }.onFailure { err ->
+                _workspaceState.update { it.copy(feedbackMessage = "Schedule failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun cancelScheduledJob(projectId: String, jobId: String) {
+        viewModelScope.launch {
+            runCatching { schedulerGateway.cancelJob(projectId, jobId) }
+                .onSuccess {
+                    refreshBackgroundData()
+                    _workspaceState.update { it.copy(feedbackMessage = "Cancelled job '$jobId'") }
+                }
+                .onFailure { err ->
+                    _workspaceState.update { it.copy(feedbackMessage = "Cancel job failed: ${err.message}") }
+                }
+        }
+    }
+
+    fun refreshBackgroundData() {
+        viewModelScope.launch {
+            val jobs = runCatching { schedulerGateway.listJobs(null) }.getOrDefault(emptyList())
+            val projects = runCatching { projectRepository.listProjects() }.getOrDefault(emptyList())
+            val logs = withContext(Dispatchers.IO) {
+                executionLogStore.listRecentRunsAcrossProjects(projects.map { it.id }, limit = 50)
+            }
+            _scheduledJobs.value = jobs
+            _recentRunLogs.value = logs
+        }
+    }
+
+    fun openRunLog(summary: ExecutionRunSummary) {
+        viewModelScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                executionLogStore.readRunLog(summary.projectId, summary.runId)
+            }.ifBlank { "(No log lines captured)" }
+            _selectedLogText.value = summary to text
+        }
+    }
+
+    fun closeRunLog() {
+        _selectedLogText.value = null
+    }
+
+    fun clearLogsForProject(projectId: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                executionLogStore.clearProjectLogs(projectId)
+            }
+            if (_selectedLogText.value?.first?.projectId == projectId) {
+                _selectedLogText.value = null
+            }
+            refreshBackgroundData()
+            _workspaceState.update { it.copy(feedbackMessage = "Cleared run logs") }
+        }
+    }
+
+    fun refreshPermissions() {
+        _permissionItems.value = PermissionCatalog.evaluateAll(appContext)
+        _isIgnoringBatteryOptimizations.value = PermissionCatalog.isIgnoringBatteryOptimizations(appContext)
+    }
+
+    fun requestRuntimePermission(permission: String) {
+        viewModelScope.launch {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                permission == Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            ) {
+                val hasFgLocation = ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasFgLocation) {
+                    _workspaceState.update {
+                        it.copy(feedbackMessage = "Grant Precise or Approximate Location first before Background Location.")
+                    }
+                    return@launch
+                }
+            }
+            try {
+                val granted = permissionCoordinator.requestPermission(permission)
+                val shortName = permission.substringAfterLast('.')
+                _workspaceState.update {
+                    it.copy(feedbackMessage = "$shortName: ${if (granted) "granted" else "denied"}")
+                }
+            } catch (t: Throwable) {
+                _workspaceState.update { it.copy(feedbackMessage = t.message ?: "Permission request failed") }
+            } finally {
+                refreshPermissions()
+            }
+        }
+    }
+
     // ---- Internal Helpers ----
 
     private suspend fun loadProjectIntoUiLocked(
@@ -1077,6 +1362,9 @@ class MainViewModel(
             activeProjectName = project.name,
             activeEntryPoint = project.entryPoint,
             isActiveProjectDefault = project.isDefault,
+            activeKeepAlive = project.keepAlive,
+            activeAutoStartOnBoot = project.autoStartOnBoot,
+            activeWakeLock = project.wakeLock,
             activePolicy = policy,
             srcFiles = srcFiles,
             dataFiles = dataFiles,
@@ -1184,12 +1472,17 @@ class MainViewModel(
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     return MainViewModel(
+                        appContext = application.applicationContext,
                         projectRuntimeManager = application.projectRuntimeManager,
                         projectRepository = application.projectRepository,
                         projectArchiveManager = application.projectArchiveManager,
                         scriptStorageStore = application.scriptStorageStore,
                         appSettingsStore = application.appSettingsStore,
                         sandboxProvider = application.sandboxProvider,
+                        backgroundExecutionManager = application.backgroundExecutionManager,
+                        schedulerGateway = application.schedulerGateway,
+                        executionLogStore = application.executionLogStore,
+                        permissionCoordinator = application.permissionCoordinator,
                     ) as T
                 }
             }

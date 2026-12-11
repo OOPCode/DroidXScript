@@ -1,7 +1,16 @@
 package uz.droidxscript
 
 import android.app.Application
+import uz.droidxscript.background.ActiveBackgroundRegistry
+import uz.droidxscript.background.BackgroundExecutionManager
+import uz.droidxscript.background.ExecutionLogStore
+import uz.droidxscript.background.LifecycleRegistry
+import uz.droidxscript.background.ScheduledJobStore
+import uz.droidxscript.bridge.AndroidNotificationGateway
 import uz.droidxscript.bridge.DeviceApiHandler
+import uz.droidxscript.bridge.JobSchedulerGateway
+import uz.droidxscript.bridge.NotificationGateway
+import uz.droidxscript.bridge.SchedulerGateway
 import uz.droidxscript.platform.ActivityProvider
 import uz.droidxscript.platform.PermissionCoordinator
 import uz.droidxscript.platform.UiCoordinator
@@ -20,8 +29,8 @@ import uz.droidxscript.storage.ScriptStorageStore
 import uz.droidxscript.storage.WorkspaceFileStore
 
 /**
- * Application entry point owning process-scoped runtime, reflection, platform delegates,
- * workspace, and per-script storage singletons.
+ * Application entry point owning process-scoped runtime, reflection, background execution,
+ * scheduling, notifications, platform delegates, workspace, and per-project storage singletons.
  */
 class MainApplication : Application() {
 
@@ -47,6 +56,27 @@ class MainApplication : Application() {
         private set
 
     lateinit var projectRuntimeManager: ProjectRuntimeManager
+        private set
+
+    lateinit var executionLogStore: ExecutionLogStore
+        private set
+
+    lateinit var lifecycleRegistry: LifecycleRegistry
+        private set
+
+    lateinit var notificationGateway: NotificationGateway
+        private set
+
+    lateinit var scheduledJobStore: ScheduledJobStore
+        private set
+
+    lateinit var schedulerGateway: SchedulerGateway
+        private set
+
+    lateinit var activeBackgroundRegistry: ActiveBackgroundRegistry
+        private set
+
+    lateinit var backgroundExecutionManager: BackgroundExecutionManager
         private set
 
     lateinit var scriptRepository: ScriptRepository
@@ -87,6 +117,17 @@ class MainApplication : Application() {
         projectArchiveManager = ProjectArchiveManager(projectRepository)
         timerManager = TimerManager()
 
+        executionLogStore = ExecutionLogStore(filesDir)
+        lifecycleRegistry = LifecycleRegistry()
+        notificationGateway = AndroidNotificationGateway(applicationContext)
+        scheduledJobStore = ScheduledJobStore(filesDir)
+        schedulerGateway = JobSchedulerGateway(
+            context = applicationContext,
+            projectRepository = projectRepository,
+            scheduledJobStore = scheduledJobStore,
+        )
+        activeBackgroundRegistry = ActiveBackgroundRegistry(applicationContext)
+
         val initialMode = appSettingsStore.settings.value.defaultReflectionMode
         val initialPolicy = when (initialMode) {
             ReflectionAccessMode.STRICT -> ReflectionPolicy.strict()
@@ -121,6 +162,26 @@ class MainApplication : Application() {
             uiCoordinator = uiCoordinator,
             permissionCoordinator = permissionCoordinator,
             deviceApiHandler = deviceApiHandler,
+            notificationGateway = notificationGateway,
+            lifecycleController = lifecycleRegistry,
+            schedulerGateway = schedulerGateway,
+        )
+        backgroundExecutionManager = BackgroundExecutionManager(
+            context = applicationContext,
+            sandboxProvider = sandboxProvider,
+            projectRepository = projectRepository,
+            storageStore = scriptStorageStore,
+            appSettingsStore = appSettingsStore,
+            reflectionRuntime = reflectionRuntime,
+            timerManager = timerManager,
+            uiCoordinator = uiCoordinator,
+            permissionCoordinator = permissionCoordinator,
+            deviceApiHandler = deviceApiHandler,
+            notificationGateway = notificationGateway,
+            lifecycleRegistry = lifecycleRegistry,
+            schedulerGateway = schedulerGateway,
+            executionLogStore = executionLogStore,
+            activeBackgroundRegistry = activeBackgroundRegistry,
         )
     }
 
@@ -129,6 +190,9 @@ class MainApplication : Application() {
     }
 
     override fun onTerminate() {
+        if (::backgroundExecutionManager.isInitialized) {
+            backgroundExecutionManager.shutdown()
+        }
         if (::projectRuntimeManager.isInitialized) {
             projectRuntimeManager.shutdown()
         }

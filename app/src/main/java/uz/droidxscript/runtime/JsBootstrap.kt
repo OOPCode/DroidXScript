@@ -33,6 +33,7 @@ object JsBootstrap {
             const callbackHandlers = new Map();
             const handleToCallbackId = new Map();
             const activeTimers = new Map();
+            const lifecycleStopHandlers = [];
 
             function unregisterCallbackByHandle(handleId, callbackIdHint) {
                 const mappedId = handleToCallbackId.get(handleId);
@@ -91,6 +92,14 @@ object JsBootstrap {
                         } catch (timerErr) {
                             emitConsole("error", ["Timer error:", timerErr]);
                         }
+                    } else if (msg.event === "lifecycle_stop") {
+                        const handlers = lifecycleStopHandlers.slice();
+                        const info = msg.payload || {};
+                        Promise.allSettled(
+                            handlers.map((fn) => Promise.resolve().then(() => fn(info)))
+                        ).finally(() => {
+                            invoke("lifecycle.ackStop", {}).catch(() => {});
+                        });
                     }
                     return;
                 }
@@ -185,6 +194,9 @@ $modulesSection
                 clipboard: clipboardApi,
                 ui: uiApi,
                 crypto: cryptoApi,
+                notifications: notificationsApi,
+                lifecycle: lifecycleApi,
+                scheduler: schedulerApi,
                 require: asyncRequireModule,
                 modules: modulesApi
             });

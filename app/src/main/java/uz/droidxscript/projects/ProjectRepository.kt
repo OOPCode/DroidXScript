@@ -175,6 +175,31 @@ class ProjectRepository(
         }
     }
 
+    suspend fun updateBackgroundConfig(
+        projectId: String,
+        keepAlive: Boolean? = null,
+        autoStartOnBoot: Boolean? = null,
+        wakeLock: Boolean? = null,
+    ): ProjectMetadata = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val entries = ensureInitializedLocked().toMutableList()
+            val idx = entries.indexOfFirst { it.id == projectId }
+            if (idx < 0) throw NoSuchElementException("Project not found: $projectId")
+            val cur = entries[idx]
+            val updated = cur.copy(
+                keepAlive = keepAlive ?: cur.keepAlive,
+                autoStartOnBoot = autoStartOnBoot ?: cur.autoStartOnBoot,
+                wakeLock = wakeLock ?: cur.wakeLock,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            entries[idx] = updated
+            val projectDir = resolveProjectDirLocked(projectId)
+            writeTextAtomicLocked(File(projectDir, PROJECT_META_FILE), updated.toJson().toString(2))
+            writeIndexLocked(entries)
+            updated
+        }
+    }
+
     suspend fun loadPolicy(projectId: String): ProjectPolicy = withContext(Dispatchers.IO) {
         mutex.withLock {
             val entries = ensureInitializedLocked()
@@ -595,6 +620,11 @@ class ProjectRepository(
                 dirName = ProjectFileArea.DATA.dirName,
             )
         }
+    }
+
+    fun logsDirForProject(projectId: String): File {
+        val projectDir = resolveProjectDirLocked(projectId)
+        return File(projectDir, LOGS_DIR_NAME).apply { mkdirs() }
     }
 
     internal suspend fun createImportedProject(

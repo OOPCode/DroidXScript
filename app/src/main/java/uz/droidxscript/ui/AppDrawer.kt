@@ -31,12 +31,13 @@ import uz.droidxscript.projects.ProjectFileEntry
 import uz.droidxscript.projects.ProjectMetadata
 
 /**
- * Adaptive navigation drawer listing platform sections (Projects, REPL, Settings),
- * independent projects, and quick-jump source files for the active project.
+ * Adaptive navigation drawer listing platform sections (`Projects`, `REPL`, `Background & Jobs`,
+ * `Permissions`, `Settings`), independent projects, and quick-jump source files.
  */
 @Composable
 fun AppDrawerContent(
     activeSection: AppSection,
+    activeBackgroundCount: Int,
     projects: List<ProjectMetadata>,
     activeProjectId: String,
     activeProjectSrcFiles: List<ProjectFileEntry>,
@@ -96,6 +97,36 @@ fun AppDrawerContent(
             modifier = Modifier
                 .padding(horizontal = 12.dp)
                 .testTag("drawer_nav_repl"),
+        )
+        NavigationDrawerItem(
+            label = {
+                Text(
+                    if (activeBackgroundCount > 0) {
+                        "Background & Jobs ($activeBackgroundCount)"
+                    } else {
+                        "Background & Jobs"
+                    }
+                )
+            },
+            selected = activeSection == AppSection.BACKGROUND,
+            onClick = {
+                onSelectSection(AppSection.BACKGROUND)
+                onCloseDrawer()
+            },
+            modifier = Modifier
+                .padding(horizontal = 12.dp)
+                .testTag("drawer_nav_background"),
+        )
+        NavigationDrawerItem(
+            label = { Text("Permissions") },
+            selected = activeSection == AppSection.PERMISSIONS,
+            onClick = {
+                onSelectSection(AppSection.PERMISSIONS)
+                onCloseDrawer()
+            },
+            modifier = Modifier
+                .padding(horizontal = 12.dp)
+                .testTag("drawer_nav_permissions"),
         )
         NavigationDrawerItem(
             label = { Text("Settings") },

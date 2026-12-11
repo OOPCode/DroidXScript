@@ -2,8 +2,8 @@ package uz.droidxscript.runtime
 
 /**
  * Generates the JavaScript Standard Library (`storage`, `permissions`, `time` + global timers,
- * `http`, `fs`, `clipboard`, `ui`, `crypto`) and pure-JS Web utility polyfills (`atob`, `btoa`,
- * `TextEncoder`, `TextDecoder`, `URLSearchParams`) for [JsBootstrap].
+ * `http`, `fs`, `clipboard`, `ui`, `crypto`, `notifications`, `lifecycle`, `scheduler`) and pure-JS
+ * Web utility polyfills (`atob`, `btoa`, `TextEncoder`, `TextDecoder`, `URLSearchParams`) for [JsBootstrap].
  */
 internal object JsBootstrapStdlib {
 
@@ -663,6 +663,94 @@ internal object JsBootstrapStdlib {
                 base64Encode: (input) => invoke("crypto.base64Encode", { input: String(input === undefined ? "" : input) }).then((res) => res ? res.base64 : ""),
                 base64Decode: (base64) => invoke("crypto.base64Decode", { base64: String(base64 === undefined ? "" : base64) }).then((res) => res ? res.text : "")
             });
+
+            const notificationsApi = Object.freeze({
+                show: (titleOrOptions, maybeBody = "") => {
+                    let payload;
+                    if (titleOrOptions && typeof titleOrOptions === "object") {
+                        payload = {
+                            id: titleOrOptions.id !== undefined ? String(titleOrOptions.id) : null,
+                            title: titleOrOptions.title !== undefined ? String(titleOrOptions.title) : "DroidXScript",
+                            body: titleOrOptions.body !== undefined ? String(titleOrOptions.body) : "",
+                            priority: titleOrOptions.priority !== undefined ? String(titleOrOptions.priority) : "default",
+                            ongoing: !!titleOrOptions.ongoing,
+                            silent: titleOrOptions.silent === true
+                        };
+                    } else {
+                        payload = {
+                            title: titleOrOptions !== undefined && titleOrOptions !== null ? String(titleOrOptions) : "DroidXScript",
+                            body: maybeBody !== undefined && maybeBody !== null ? String(maybeBody) : ""
+                        };
+                    }
+                    return invoke("notifications.show", payload);
+                },
+                cancel: (id) => {
+                    if (typeof id !== "string" || id.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "notifications.cancel requires a non-empty string id."));
+                    }
+                    return invoke("notifications.cancel", { id: id }).then((res) => !!(res && res.cancelled));
+                },
+                cancelAll: () => invoke("notifications.cancelAll", {}).then((res) => res ? res.cancelledCount : 0),
+                areEnabled: () => invoke("notifications.areEnabled", {}).then((res) => !!(res && res.enabled))
+            });
+
+            const lifecycleApi = Object.freeze({
+                getState: () => invoke("lifecycle.getState", {}),
+                isBackground: () => invoke("lifecycle.getState", {}).then((res) => !!(res && res.isBackground)),
+                keepAlive: (enabled = true) => invoke("lifecycle.keepAlive", { enabled: !!enabled }),
+                onStop: (handler) => {
+                    if (typeof handler !== "function") {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "lifecycle.onStop requires a callback function."));
+                    }
+                    lifecycleStopHandlers.push(handler);
+                    return invoke("lifecycle.registerOnStop", {}).then(() => undefined);
+                }
+            });
+
+            const schedulerApi = Object.freeze({
+                scheduleOnce: (options = {}) => {
+                    if (!options || typeof options !== "object") {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "scheduler.scheduleOnce requires an options object."));
+                    }
+                    const payload = {
+                        delaySeconds: options.delaySeconds !== undefined ? options.delaySeconds : 0,
+                        requiresNetwork: !!options.requiresNetwork,
+                        requiresCharging: !!options.requiresCharging
+                    };
+                    if (options.jobId !== undefined && options.jobId !== null) payload.jobId = String(options.jobId);
+                    if (options.projectId !== undefined && options.projectId !== null) payload.projectId = String(options.projectId);
+                    return invoke("scheduler.scheduleOnce", payload);
+                },
+                schedulePeriodic: (options = {}) => {
+                    if (!options || typeof options !== "object") {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "scheduler.schedulePeriodic requires an options object."));
+                    }
+                    const payload = {
+                        intervalMinutes: options.intervalMinutes,
+                        requiresNetwork: !!options.requiresNetwork,
+                        requiresCharging: !!options.requiresCharging
+                    };
+                    if (options.jobId !== undefined && options.jobId !== null) payload.jobId = String(options.jobId);
+                    if (options.projectId !== undefined && options.projectId !== null) payload.projectId = String(options.projectId);
+                    return invoke("scheduler.schedulePeriodic", payload);
+                },
+                list: (projectId = undefined) => {
+                    const payload = projectId !== undefined && projectId !== null ? { projectId: String(projectId) } : {};
+                    return invoke("scheduler.list", payload).then((res) => (res && Array.isArray(res.jobs)) ? res.jobs : []);
+                },
+                cancel: (jobId, projectId = undefined) => {
+                    if (typeof jobId !== "string" || jobId.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "scheduler.cancel requires a non-empty jobId."));
+                    }
+                    const payload = { jobId: jobId };
+                    if (projectId !== undefined && projectId !== null) payload.projectId = String(projectId);
+                    return invoke("scheduler.cancel", payload).then((res) => !!(res && res.cancelled));
+                },
+                cancelAll: (projectId = undefined) => {
+                    const payload = projectId !== undefined && projectId !== null ? { projectId: String(projectId) } : {};
+                    return invoke("scheduler.cancelAll", payload).then((res) => res ? res.cancelledCount : 0);
+                }
+            });
     """.trimIndent()
 
     fun buildUnsupportedStdlibEntries(): String = """
@@ -726,6 +814,25 @@ internal object JsBootstrapStdlib {
                     randomBytes: unsupportedBridgeError,
                     base64Encode: unsupportedBridgeError,
                     base64Decode: unsupportedBridgeError
+                }),
+                notifications: Object.freeze({
+                    show: unsupportedBridgeError,
+                    cancel: unsupportedBridgeError,
+                    cancelAll: unsupportedBridgeError,
+                    areEnabled: unsupportedBridgeError
+                }),
+                lifecycle: Object.freeze({
+                    getState: unsupportedBridgeError,
+                    isBackground: unsupportedBridgeError,
+                    keepAlive: unsupportedBridgeError,
+                    onStop: unsupportedBridgeError
+                }),
+                scheduler: Object.freeze({
+                    scheduleOnce: unsupportedBridgeError,
+                    schedulePeriodic: unsupportedBridgeError,
+                    list: unsupportedBridgeError,
+                    cancel: unsupportedBridgeError,
+                    cancelAll: unsupportedBridgeError
                 })
     """.trimIndent()
 }

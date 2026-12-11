@@ -38,6 +38,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import uz.droidxscript.background.BackgroundRuntimeState
+import uz.droidxscript.background.ExecutionRunSummary
+import uz.droidxscript.background.ScheduledJobRecord
+import uz.droidxscript.platform.PermissionStatusItem
 import uz.droidxscript.projects.BridgeCapability
 import uz.droidxscript.projects.ProjectFileArea
 import uz.droidxscript.projects.StrictAllowlistCategory
@@ -69,6 +73,12 @@ fun MainScreen(
     replConsole: List<ConsoleEntry>,
     appSettings: AppSettings,
     sandboxCapabilities: RuntimeCapabilities,
+    backgroundState: BackgroundRuntimeState,
+    scheduledJobs: List<ScheduledJobRecord>,
+    recentRunLogs: List<ExecutionRunSummary>,
+    selectedLogText: Pair<ExecutionRunSummary, String>?,
+    permissionItems: List<PermissionStatusItem>,
+    isIgnoringBatteryOptimizations: Boolean,
     onSelectSection: (AppSection) -> Unit,
     onSelectProjectTab: (ProjectTab) -> Unit,
     onSelectProject: (String) -> Unit,
@@ -93,6 +103,27 @@ fun MainScreen(
     onSaveClick: () -> Unit,
     onRunFileClick: () -> Unit,
     onRunEntryClick: () -> Unit,
+    onRunBackgroundClick: () -> Unit,
+    onStopBackgroundProjectClick: (String) -> Unit,
+    onStartBackgroundProjectClick: (String) -> Unit,
+    onStopAllBackgroundClick: () -> Unit,
+    onSetProjectBackgroundConfig: (keepAlive: Boolean?, autoStartOnBoot: Boolean?, wakeLock: Boolean?) -> Unit,
+    onScheduleJob: (
+        projectId: String,
+        jobId: String,
+        isPeriodic: Boolean,
+        intervalMinutes: Long,
+        delaySeconds: Long,
+        requiresNetwork: Boolean,
+        requiresCharging: Boolean,
+    ) -> Unit,
+    onCancelScheduledJob: (projectId: String, jobId: String) -> Unit,
+    onRefreshBackgroundClick: () -> Unit,
+    onOpenRunLog: (ExecutionRunSummary) -> Unit,
+    onCloseRunLog: () -> Unit,
+    onClearProjectLogs: (String) -> Unit,
+    onRequestRuntimePermission: (String) -> Unit,
+    onRefreshPermissionsClick: () -> Unit,
     onStopProjectClick: () -> Unit,
     onResetProjectClick: () -> Unit,
     onClearProjectConsoleClick: () -> Unit,
@@ -132,6 +163,7 @@ fun MainScreen(
         drawerContent = {
             AppDrawerContent(
                 activeSection = activeSection,
+                activeBackgroundCount = backgroundState.activeProjects.size,
                 projects = workspaceState.projects,
                 activeProjectId = workspaceState.activeProjectId,
                 activeProjectSrcFiles = workspaceState.srcFiles,
@@ -166,6 +198,8 @@ fun MainScreen(
                     title = when (activeSection) {
                         AppSection.PROJECTS -> workspaceState.activeProjectName
                         AppSection.REPL -> "REPL"
+                        AppSection.BACKGROUND -> "Background & Jobs"
+                        AppSection.PERMISSIONS -> "Permissions"
                         AppSection.SETTINGS -> "Settings"
                     },
                     subtitle = if (activeSection == AppSection.PROJECTS) {
@@ -234,6 +268,9 @@ fun MainScreen(
                                             editorText = editorText,
                                             projectSnapshot = projectSnapshot,
                                             projectConsole = projectConsole,
+                                            isRunningInBackground = backgroundState.activeProjects.any {
+                                                it.projectId == workspaceState.activeProjectId
+                                            },
                                             showLatestOutputPreview = false,
                                             onCodeChanged = onCodeChanged,
                                             onOpenFile = onOpenFile,
@@ -241,10 +278,15 @@ fun MainScreen(
                                             onSaveClick = onSaveClick,
                                             onRunFileClick = onRunFileClick,
                                             onRunEntryClick = onRunEntryClick,
+                                            onRunBackgroundClick = onRunBackgroundClick,
+                                            onStopBackgroundClick = {
+                                                onStopBackgroundProjectClick(workspaceState.activeProjectId)
+                                            },
                                             onStopProjectClick = onStopProjectClick,
                                             onResetProjectClick = onResetProjectClick,
                                             onClearProjectConsoleClick = onClearProjectConsoleClick,
                                             onOpenConsoleClick = { onSelectProjectTab(ProjectTab.CONSOLE) },
+                                            onSetProjectBackgroundConfig = onSetProjectBackgroundConfig,
                                             onToggleProjectReflectionMode = onToggleProjectReflectionMode,
                                             onSetCapabilityEnabled = onSetCapabilityEnabled,
                                             onAddStrictAllowlistItem = onAddStrictAllowlistItem,
@@ -314,6 +356,9 @@ fun MainScreen(
                                     editorText = editorText,
                                     projectSnapshot = projectSnapshot,
                                     projectConsole = projectConsole,
+                                    isRunningInBackground = backgroundState.activeProjects.any {
+                                        it.projectId == workspaceState.activeProjectId
+                                    },
                                     showLatestOutputPreview = true,
                                     onCodeChanged = onCodeChanged,
                                     onOpenFile = onOpenFile,
@@ -321,10 +366,15 @@ fun MainScreen(
                                     onSaveClick = onSaveClick,
                                     onRunFileClick = onRunFileClick,
                                     onRunEntryClick = onRunEntryClick,
+                                    onRunBackgroundClick = onRunBackgroundClick,
+                                    onStopBackgroundClick = {
+                                        onStopBackgroundProjectClick(workspaceState.activeProjectId)
+                                    },
                                     onStopProjectClick = onStopProjectClick,
                                     onResetProjectClick = onResetProjectClick,
                                     onClearProjectConsoleClick = onClearProjectConsoleClick,
                                     onOpenConsoleClick = { onSelectProjectTab(ProjectTab.CONSOLE) },
+                                    onSetProjectBackgroundConfig = onSetProjectBackgroundConfig,
                                     onToggleProjectReflectionMode = onToggleProjectReflectionMode,
                                     onSetCapabilityEnabled = onSetCapabilityEnabled,
                                     onAddStrictAllowlistItem = onAddStrictAllowlistItem,
@@ -356,6 +406,37 @@ fun MainScreen(
                         onStopClick = onReplStopClick,
                         onResetClick = onReplResetClick,
                         onClearClick = onReplClearClick,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+
+                    AppSection.BACKGROUND -> BackgroundScreen(
+                        backgroundState = backgroundState,
+                        projects = workspaceState.projects,
+                        activeProjectId = workspaceState.activeProjectId,
+                        scheduledJobs = scheduledJobs,
+                        recentRunLogs = recentRunLogs,
+                        selectedLogText = selectedLogText,
+                        onStartProjectBackground = onStartBackgroundProjectClick,
+                        onStopProjectBackground = onStopBackgroundProjectClick,
+                        onStopAllBackground = onStopAllBackgroundClick,
+                        onScheduleJob = onScheduleJob,
+                        onCancelScheduledJob = onCancelScheduledJob,
+                        onRefreshClick = onRefreshBackgroundClick,
+                        onOpenRunLog = onOpenRunLog,
+                        onCloseRunLog = onCloseRunLog,
+                        onClearProjectLogs = onClearProjectLogs,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+
+                    AppSection.PERMISSIONS -> PermissionsScreen(
+                        items = permissionItems,
+                        isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+                        onRequestRuntimePermission = onRequestRuntimePermission,
+                        onRefreshPermissions = onRefreshPermissionsClick,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
@@ -396,6 +477,7 @@ private fun ProjectPaneContent(
     editorText: String,
     projectSnapshot: RuntimeSnapshot,
     projectConsole: List<ConsoleEntry>,
+    isRunningInBackground: Boolean,
     showLatestOutputPreview: Boolean,
     onCodeChanged: (String) -> Unit,
     onOpenFile: (ProjectFileArea, String) -> Unit,
@@ -403,10 +485,13 @@ private fun ProjectPaneContent(
     onSaveClick: () -> Unit,
     onRunFileClick: () -> Unit,
     onRunEntryClick: () -> Unit,
+    onRunBackgroundClick: () -> Unit,
+    onStopBackgroundClick: () -> Unit,
     onStopProjectClick: () -> Unit,
     onResetProjectClick: () -> Unit,
     onClearProjectConsoleClick: () -> Unit,
     onOpenConsoleClick: () -> Unit,
+    onSetProjectBackgroundConfig: (keepAlive: Boolean?, autoStartOnBoot: Boolean?, wakeLock: Boolean?) -> Unit,
     onToggleProjectReflectionMode: () -> Unit,
     onSetCapabilityEnabled: (BridgeCapability, Boolean) -> Unit,
     onAddStrictAllowlistItem: (StrictAllowlistCategory, String) -> Unit,
@@ -428,6 +513,7 @@ private fun ProjectPaneContent(
             code = editorText,
             workspaceState = workspaceState,
             snapshot = projectSnapshot,
+            isRunningInBackground = isRunningInBackground,
             latestConsoleEntry = projectConsole.lastOrNull(),
             showLatestOutputPreview = showLatestOutputPreview,
             onCodeChanged = onCodeChanged,
@@ -436,6 +522,8 @@ private fun ProjectPaneContent(
             onSaveClick = onSaveClick,
             onRunFileClick = onRunFileClick,
             onRunEntryClick = onRunEntryClick,
+            onRunBackgroundClick = onRunBackgroundClick,
+            onStopBackgroundClick = onStopBackgroundClick,
             onStopClick = onStopProjectClick,
             onResetClick = onResetProjectClick,
             onOpenConsoleClick = onOpenConsoleClick,
@@ -453,6 +541,12 @@ private fun ProjectPaneContent(
         ProjectTab.POLICY -> ProjectPolicyTab(
             projectName = workspaceState.activeProjectName,
             policy = workspaceState.activePolicy,
+            keepAlive = workspaceState.activeKeepAlive,
+            autoStartOnBoot = workspaceState.activeAutoStartOnBoot,
+            wakeLock = workspaceState.activeWakeLock,
+            onSetKeepAlive = { enabled -> onSetProjectBackgroundConfig(enabled, null, null) },
+            onSetAutoStartOnBoot = { enabled -> onSetProjectBackgroundConfig(null, enabled, null) },
+            onSetWakeLock = { enabled -> onSetProjectBackgroundConfig(null, null, enabled) },
             onToggleReflectionMode = onToggleProjectReflectionMode,
             onSetCapabilityEnabled = onSetCapabilityEnabled,
             onAddAllowlistItem = onAddStrictAllowlistItem,
