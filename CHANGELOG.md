@@ -2,7 +2,7 @@
 
 All notable changes to **DroidXScript** are documented in this file.
 
-## [Unreleased] — Phase 6 & Hardening Pass
+## [0.6.0-beta] — 2026-12-12 — Phase 6 & Hardening Pass
 
 ### Added
 - **Local HTTP Server (`droidx.server.*`)**: Embedded Kotlin `ServerSocket` HTTP/1.1 server (`LocalHttpServerManager`, `ServerBridgeModule`), Express-style `droidx.server.create()` router with middleware and `:param`/`*` routes, `127.0.0.1` & `0.0.0.0` binding, `req.queryAll` multi-value query params, and active server monitor in **Background & Jobs**.

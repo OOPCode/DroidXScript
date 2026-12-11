@@ -222,3 +222,7 @@ adb shell am start -n uz.droidxscript/.MainActivity
 - **Handle, callback, and collection bounds**: Sessions are capped at `512` active handles and `64` active callbacks, converted collections/maps are capped at `512` items (`65536` bytes for `byte[]` handles), bridge messages remain bounded at 1 MiB (`MAX_MESSAGE_BYTES`), and Java abstract callbacks without a custom Kotlin adapter (beyond interface proxies, `BroadcastReceiver`, and `ConnectivityManager.NetworkCallback`) require concrete adapter classes.
 - **Android OS background survival boundaries**: Non-root Android apps cannot override OS-level `Force Stop`, aggressive vendor OEM battery killers (MIUI/ColorOS/OneUI/XOS), or strict `JobScheduler` throttling (`>= 15` min periodic minimum); enabling Doze exemption and OEM auto-start/Recents lock improves real-world survival, while `BOOT_COMPLETED` restarts require a `RECEIVE_BOOT_COMPLETED`-eligible install.
 - **No Node.js, DOM, or ES `import`/`export`**: Browser globals (`window`, `document`), Node core built-ins (`process`, Node `fs`/`path`), and static ES module `import`/`export` syntax remain out of scope (CommonJS `require(...)` and `await droidx.require(...)` are supported).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
