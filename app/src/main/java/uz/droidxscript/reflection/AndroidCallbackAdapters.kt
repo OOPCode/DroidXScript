@@ -3,10 +3,14 @@ package uz.droidxscript.reflection
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 
 /**
  * Concrete Kotlin adapters for common abstract Android callback classes that cannot be created
@@ -19,6 +23,7 @@ object AndroidCallbackAdapters {
         asyncCallbackHandler: AsyncCallbackHandler,
         eventSink: CallbackEventSink,
         isCancelled: () -> Boolean,
+        contextSanitizer: (Context?) -> Context? = { it },
     ): CallbackHandleDescriptor {
         return asyncCallbackHandler.registerCallbackInstance(
             sessionId = sessionId,
@@ -32,7 +37,7 @@ object AndroidCallbackAdapters {
                         activeFlag = activeFlag,
                         isCancelled = isCancelled,
                         methodName = "onReceive",
-                        rawArgs = arrayOf(context, intent),
+                        rawArgs = arrayOf(contextSanitizer(context), intent),
                         eventSink = eventSink,
                     )
                 }
@@ -87,6 +92,32 @@ object AndroidCallbackAdapters {
                         isCancelled = isCancelled,
                         methodName = methodName,
                         rawArgs = rawArgs,
+                        eventSink = eventSink,
+                    )
+                }
+            }
+        }
+    }
+
+    fun createContentObserver(
+        sessionId: String,
+        asyncCallbackHandler: AsyncCallbackHandler,
+        eventSink: CallbackEventSink,
+        isCancelled: () -> Boolean,
+    ): CallbackHandleDescriptor {
+        return asyncCallbackHandler.registerCallbackInstance(
+            sessionId = sessionId,
+            isCancelled = isCancelled,
+        ) { callbackId, activeFlag ->
+            object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean, uri: Uri?) {
+                    asyncCallbackHandler.emitCallbackEvent(
+                        sessionId = sessionId,
+                        callbackId = callbackId,
+                        activeFlag = activeFlag,
+                        isCancelled = isCancelled,
+                        methodName = "onChange",
+                        rawArgs = arrayOf(selfChange, uri?.toString()),
                         eventSink = eventSink,
                     )
                 }

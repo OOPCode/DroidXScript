@@ -1,9 +1,11 @@
 package uz.droidxscript.ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -22,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import uz.droidxscript.platform.ScriptUiDialog
 import uz.droidxscript.projects.ProjectFileArea
 import uz.droidxscript.projects.ProjectMetadata
+import uz.droidxscript.projects.ProjectTemplates
 
 /**
  * Active modal dialog state for project and file CRUD operations.
@@ -51,7 +54,7 @@ sealed class WorkspaceDialogState {
 fun WorkspaceDialogHost(
     dialogState: WorkspaceDialogState,
     onDismiss: () -> Unit,
-    onConfirmCreateProject: (String) -> Unit,
+    onConfirmCreateProject: (name: String, templateId: String) -> Unit,
     onConfirmRenameProject: (String) -> Unit,
     onConfirmDeleteProject: () -> Unit,
     onConfirmCreateFile: (ProjectFileArea, String) -> Unit,
@@ -60,11 +63,7 @@ fun WorkspaceDialogHost(
 ) {
     when (dialogState) {
         WorkspaceDialogState.None -> Unit
-        is WorkspaceDialogState.CreateProject -> TextInputDialog(
-            title = "New Project",
-            label = "Project name (e.g. SensorMonitor)",
-            initialValue = "",
-            confirmLabel = "Create",
+        is WorkspaceDialogState.CreateProject -> CreateProjectDialog(
             error = dialogState.error,
             onDismiss = onDismiss,
             onConfirm = onConfirmCreateProject,
@@ -108,6 +107,71 @@ fun WorkspaceDialogHost(
             onConfirm = { onConfirmDeleteFile(dialogState.area, dialogState.path) },
         )
     }
+}
+
+@Composable
+private fun CreateProjectDialog(
+    error: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, templateId: String) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var selectedTemplate by remember { mutableStateOf(ProjectTemplates.BLANK) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New Project") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("Project name (e.g. SensorMonitor)") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_project_name_input"),
+                    isError = error != null,
+                )
+                Text(
+                    text = "Template: ${selectedTemplate.subtitle}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ProjectTemplates.ALL.forEach { tpl ->
+                        FilterChip(
+                            selected = selectedTemplate.id == tpl.id,
+                            onClick = { selectedTemplate = tpl },
+                            label = { Text(tpl.title) },
+                        )
+                    }
+                }
+                if (error != null) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(name, selectedTemplate.id) }) {
+                Text("Create")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

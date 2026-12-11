@@ -509,12 +509,56 @@ internal object JsBootstrapStdlib {
                 return out;
             }
 
+            let nextHttpReqSeq = 1;
+
             const httpApi = Object.freeze({
+                createAbortController: () => {
+                    const listeners = [];
+                    const requestIds = new Set();
+                    const signal = {
+                        aborted: false,
+                        reason: undefined,
+                        _requestIds: requestIds,
+                        addEventListener: (type, fn) => {
+                            if (type === "abort" && typeof fn === "function") listeners.push(fn);
+                        },
+                        removeEventListener: (type, fn) => {
+                            if (type !== "abort") return;
+                            const idx = listeners.indexOf(fn);
+                            if (idx >= 0) listeners.splice(idx, 1);
+                        }
+                    };
+                    return Object.freeze({
+                        signal: signal,
+                        abort: (reason = undefined) => {
+                            if (signal.aborted) return;
+                            signal.aborted = true;
+                            signal.reason = reason;
+                            for (const reqId of Array.from(requestIds)) {
+                                invoke("http.abort", { requestId: reqId }).catch(() => {});
+                            }
+                            requestIds.clear();
+                            for (const fn of listeners.slice()) {
+                                try { fn(reason); } catch (_e) {}
+                            }
+                        }
+                    });
+                },
                 request: (options) => {
                     if (!options || typeof options !== "object" || typeof options.url !== "string" || options.url.length === 0) {
                         return Promise.reject(createBridgeError("INVALID_ARGS", "http.request requires options with a non-empty url."));
                     }
+                    const signal = options.signal;
+                    if (signal && signal.aborted) {
+                        return Promise.reject(createBridgeError("CANCELLED", "HTTP request aborted"));
+                    }
                     const payload = { url: options.url };
+                    let trackedReqId = null;
+                    if (signal && signal._requestIds instanceof Set) {
+                        trackedReqId = "httpreq-" + (nextHttpReqSeq++);
+                        payload.requestId = trackedReqId;
+                        signal._requestIds.add(trackedReqId);
+                    }
                     const reqResponseType = options.responseType !== undefined
                         ? String(options.responseType).trim().toLowerCase()
                         : "text";
@@ -525,7 +569,9 @@ internal object JsBootstrapStdlib {
                     const headers = (options.headers && typeof options.headers === "object")
                         ? Object.assign({}, options.headers)
                         : {};
-                    if (options.bodyBase64 !== undefined) {
+                    if (Array.isArray(options.multipart)) {
+                        payload.multipart = options.multipart;
+                    } else if (options.bodyBase64 !== undefined) {
                         payload.bodyBase64 = String(options.bodyBase64);
                     } else if (options.body !== undefined && options.body !== null) {
                         if (typeof options.body === "string") {
@@ -541,7 +587,13 @@ internal object JsBootstrapStdlib {
                         }
                     }
                     payload.headers = headers;
-                    return invoke("http.request", payload).then((res) => wrapHttpResponse(res, reqResponseType));
+                    return invoke("http.request", payload)
+                        .then((res) => wrapHttpResponse(res, reqResponseType))
+                        .finally(() => {
+                            if (trackedReqId && signal && signal._requestIds instanceof Set) {
+                                signal._requestIds.delete(trackedReqId);
+                            }
+                        });
                 },
                 fetch: (url, options = {}) => {
                     if (typeof url !== "string" || url.length === 0) {
@@ -751,6 +803,360 @@ internal object JsBootstrapStdlib {
                     return invoke("scheduler.cancelAll", payload).then((res) => res ? res.cancelledCount : 0);
                 }
             });
+
+            const envApi = Object.freeze({
+                get: (key, defaultValue = null) => {
+                    if (typeof key !== "string" || key.trim().length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "env.get requires a non-empty key string."));
+                    }
+                    return invoke("env.get", { key: key.trim() }).then((res) => (res && res.found === true) ? res.value : defaultValue);
+                },
+                has: (key) => {
+                    if (typeof key !== "string" || key.trim().length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "env.has requires a non-empty key string."));
+                    }
+                    return invoke("env.has", { key: key.trim() }).then((res) => !!(res && res.exists));
+                },
+                keys: () => invoke("env.keys", {}).then((res) => (res && Array.isArray(res.keys)) ? res.keys : []),
+                all: () => invoke("env.all", {}).then((res) => (res && res.values) ? res.values : {})
+            });
+
+            function createServerResponse(requestId) {
+                let sent = false;
+                let statusCode = 200;
+                let statusText = "";
+                const headers = {};
+                function sendPayload(bodyFields) {
+                    if (sent) return Promise.resolve({ delivered: false });
+                    sent = true;
+                    const payload = Object.assign({
+                        requestId: requestId,
+                        status: statusCode,
+                        statusText: statusText,
+                        headers: Object.assign({}, headers)
+                    }, bodyFields);
+                    return invoke("server.respond", payload);
+                }
+                const res = {
+                    get sent() { return sent; },
+                    status: (code, text = "") => {
+                        statusCode = Number(code) || 200;
+                        statusText = text ? String(text) : "";
+                        return res;
+                    },
+                    header: (name, value) => {
+                        if (typeof name === "string" && name.trim().length > 0 && value !== undefined && value !== null) {
+                            headers[name.trim()] = String(value);
+                        }
+                        return res;
+                    },
+                    set: (name, value) => res.header(name, value),
+                    text: (str) => {
+                        if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+                            headers["Content-Type"] = "text/plain; charset=utf-8";
+                        }
+                        return sendPayload({ body: str === undefined || str === null ? "" : String(str) });
+                    },
+                    html: (str) => {
+                        if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+                            headers["Content-Type"] = "text/html; charset=utf-8";
+                        }
+                        return sendPayload({ body: str === undefined || str === null ? "" : String(str) });
+                    },
+                    json: (data) => {
+                        headers["Content-Type"] = "application/json; charset=utf-8";
+                        return sendPayload({ body: JSON.stringify(data === undefined ? null : data) });
+                    },
+                    binary: (base64, contentType = "application/octet-stream") => {
+                        if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+                            headers["Content-Type"] = String(contentType || "application/octet-stream");
+                        }
+                        return sendPayload({ bodyBase64: String(base64 || "") });
+                    },
+                    redirect: (location, code = 302) => {
+                        statusCode = Number(code) || 302;
+                        headers["Location"] = String(location || "/");
+                        return sendPayload({ body: "" });
+                    },
+                    send: (body) => {
+                        if (body === undefined || body === null) {
+                            return sendPayload({ body: "" });
+                        }
+                        if (typeof body === "object") {
+                            return res.json(body);
+                        }
+                        return res.text(String(body));
+                    }
+                };
+                return res;
+            }
+
+            function dispatchServerRequest(handler, rawReq) {
+                const req = Object.assign({}, rawReq, {
+                    params: {},
+                    json: () => JSON.parse(rawReq.body && rawReq.body.length > 0 ? rawReq.body : "null")
+                });
+                const res = createServerResponse(rawReq.requestId);
+                try {
+                    const out = handler(req, res);
+                    if (out && typeof out.then === "function") {
+                        out.then(() => {
+                            if (!res.sent) {
+                                res.status(204).send("");
+                            }
+                        }, (err) => {
+                            emitConsole("error", ["Server handler error:", err]);
+                            if (!res.sent) {
+                                res.status(500).text("Internal Server Error: " + (err && err.message ? err.message : String(err))).catch(() => {});
+                            }
+                        });
+                    }
+                } catch (err) {
+                    emitConsole("error", ["Server handler error:", err]);
+                    if (!res.sent) {
+                        res.status(500).text("Internal Server Error: " + (err && err.message ? err.message : String(err))).catch(() => {});
+                    }
+                }
+            }
+
+            function matchRoutePattern(pattern, path) {
+                if (pattern === "*" || pattern === "/*") return { "*": path };
+                const patSegs = pattern.split("/").filter((s) => s.length > 0);
+                const pathSegs = path.split("/").filter((s) => s.length > 0);
+                const params = {};
+                for (let i = 0; i < patSegs.length; i++) {
+                    const p = patSegs[i];
+                    if (p === "*") {
+                        params["*"] = pathSegs.slice(i).join("/");
+                        return params;
+                    }
+                    if (i >= pathSegs.length) return null;
+                    if (p.startsWith(":")) {
+                        params[p.slice(1)] = pathSegs[i];
+                    } else if (p !== pathSegs[i]) {
+                        return null;
+                    }
+                }
+                return patSegs.length === pathSegs.length ? params : null;
+            }
+
+            function createServerApp() {
+                const middlewares = [];
+                const routes = [];
+                let activeServerId = null;
+
+                const dispatchApp = async (req, res) => {
+                    for (let i = 0; i < middlewares.length; i++) {
+                        const mw = middlewares[i];
+                        if (!mw.prefix || req.path === mw.prefix || req.path.startsWith(mw.prefix + "/")) {
+                            let nextCalled = false;
+                            await Promise.resolve(mw.fn(req, res, () => { nextCalled = true; }));
+                            if (res.sent || !nextCalled) return;
+                        }
+                    }
+                    for (let i = 0; i < routes.length; i++) {
+                        const r = routes[i];
+                        if (r.method !== "ALL" && r.method !== req.method) continue;
+                        const params = matchRoutePattern(r.pattern, req.path);
+                        if (params !== null) {
+                            req.params = params;
+                            await Promise.resolve(r.fn(req, res));
+                            return;
+                        }
+                    }
+                    if (!res.sent) {
+                        await res.status(404).json({ error: "Not Found", path: req.path });
+                    }
+                };
+
+                const app = {
+                    use: (prefixOrFn, maybeFn = undefined) => {
+                        if (typeof prefixOrFn === "function") {
+                            middlewares.push({ prefix: "", fn: prefixOrFn });
+                        } else if (typeof prefixOrFn === "string" && typeof maybeFn === "function") {
+                            middlewares.push({ prefix: prefixOrFn.replace(/\/+$/, ""), fn: maybeFn });
+                        } else {
+                            throw createBridgeError("INVALID_ARGS", "app.use requires a handler function.");
+                        }
+                        return app;
+                    },
+                    route: (method, pattern, fn) => {
+                        if (typeof pattern !== "string" || typeof fn !== "function") {
+                            throw createBridgeError("INVALID_ARGS", "Route requires pattern string and handler function.");
+                        }
+                        routes.push({ method: String(method || "ALL").toUpperCase(), pattern: pattern, fn: fn });
+                        return app;
+                    },
+                    get: (pattern, fn) => app.route("GET", pattern, fn),
+                    post: (pattern, fn) => app.route("POST", pattern, fn),
+                    put: (pattern, fn) => app.route("PUT", pattern, fn),
+                    patch: (pattern, fn) => app.route("PATCH", pattern, fn),
+                    delete: (pattern, fn) => app.route("DELETE", pattern, fn),
+                    all: (pattern, fn) => app.route("ALL", pattern, fn),
+                    listen: async (portOrOptions = 0) => {
+                        const opts = (typeof portOrOptions === "number")
+                            ? { port: portOrOptions }
+                            : (portOrOptions && typeof portOrOptions === "object" ? portOrOptions : {});
+                        const started = await serverApi.start(opts, dispatchApp);
+                        activeServerId = started.serverId;
+                        return started;
+                    },
+                    close: () => {
+                        if (!activeServerId) return Promise.resolve(false);
+                        const id = activeServerId;
+                        activeServerId = null;
+                        return serverApi.stop(id);
+                    }
+                };
+                return app;
+            }
+
+            const serverApi = Object.freeze({
+                create: () => createServerApp(),
+                start: (optionsOrHandler, maybeHandler = undefined) => {
+                    let options = {};
+                    let handler = null;
+                    if (typeof optionsOrHandler === "function") {
+                        handler = optionsOrHandler;
+                    } else {
+                        options = optionsOrHandler && typeof optionsOrHandler === "object" ? optionsOrHandler : {};
+                        handler = maybeHandler;
+                    }
+                    if (typeof handler !== "function") {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "server.start requires a request handler function."));
+                    }
+                    const payload = {};
+                    if (options.host !== undefined) payload.host = String(options.host);
+                    if (options.port !== undefined) payload.port = options.port;
+                    pendingServerStarts++;
+                    return invoke("server.start", payload).then((info) => {
+                        serverHandlers.set(info.serverId, handler);
+                        pendingServerStarts = Math.max(0, pendingServerStarts - 1);
+                        for (let i = earlyServerRequests.length - 1; i >= 0; i--) {
+                            const queued = earlyServerRequests[i];
+                            if (queued.serverId === info.serverId) {
+                                earlyServerRequests.splice(i, 1);
+                                dispatchServerRequest(handler, queued);
+                            } else if (pendingServerStarts === 0 && !serverHandlers.has(queued.serverId)) {
+                                earlyServerRequests.splice(i, 1);
+                                invoke("server.respond", {
+                                    requestId: queued.requestId,
+                                    status: 404,
+                                    body: "No handler registered"
+                                }).catch(() => {});
+                            }
+                        }
+                        return Object.assign({}, info, {
+                            close: () => serverApi.stop(info.serverId)
+                        });
+                    }, (err) => {
+                        pendingServerStarts = Math.max(0, pendingServerStarts - 1);
+                        if (pendingServerStarts === 0 && earlyServerRequests.length > 0) {
+                            while (earlyServerRequests.length > 0) {
+                                const queued = earlyServerRequests.shift();
+                                if (!serverHandlers.has(queued.serverId)) {
+                                    invoke("server.respond", {
+                                        requestId: queued.requestId,
+                                        status: 404,
+                                        body: "No handler registered"
+                                    }).catch(() => {});
+                                }
+                            }
+                        }
+                        throw err;
+                    });
+                },
+                stop: (serverId) => {
+                    if (typeof serverId !== "string" || serverId.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "server.stop requires a non-empty serverId."));
+                    }
+                    serverHandlers.delete(serverId);
+                    return invoke("server.stop", { serverId: serverId }).then((res) => !!(res && res.stopped));
+                },
+                list: () => invoke("server.list", {}).then((res) => (res && Array.isArray(res.servers)) ? res.servers : []),
+                stopAll: () => {
+                    serverHandlers.clear();
+                    return invoke("server.stopAll", {}).then((res) => res ? res.stoppedCount : 0);
+                }
+            });
+
+            const eventsApi = Object.freeze({
+                emit: (topic, payload = null) => {
+                    if (typeof topic !== "string" || topic.trim().length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "events.emit requires a non-empty topic string."));
+                    }
+                    return invoke("events.emit", { topic: topic.trim(), payload: payload === undefined ? null : payload });
+                },
+                on: (topic, handler) => {
+                    if (typeof topic !== "string" || topic.trim().length === 0 || typeof handler !== "function") {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "events.on requires a topic string and handler function."));
+                    }
+                    const cleanTopic = topic.trim();
+                    return invoke("events.subscribe", { topic: cleanTopic }).then((res) => {
+                        const subId = res.subId;
+                        eventListeners.set(subId, { topic: cleanTopic, once: false, fn: handler });
+                        return subId;
+                    });
+                },
+                once: (topic, handler) => {
+                    if (typeof topic !== "string" || topic.trim().length === 0 || typeof handler !== "function") {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "events.once requires a topic string and handler function."));
+                    }
+                    const cleanTopic = topic.trim();
+                    return invoke("events.subscribe", { topic: cleanTopic }).then((res) => {
+                        const subId = res.subId;
+                        eventListeners.set(subId, { topic: cleanTopic, once: true, fn: handler });
+                        return subId;
+                    });
+                },
+                off: (subId) => {
+                    if (typeof subId !== "string" || subId.length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "events.off requires a non-empty subscription ID."));
+                    }
+                    eventListeners.delete(subId);
+                    return invoke("events.unsubscribe", { subId: subId }).then((res) => !!(res && res.unsubscribed));
+                },
+                recent: (topic = undefined, limit = undefined) => {
+                    const payload = {};
+                    if (topic !== undefined && topic !== null) payload.topic = String(topic);
+                    if (limit !== undefined && limit !== null) payload.limit = limit;
+                    return invoke("events.recent", payload).then((res) => (res && Array.isArray(res.events)) ? res.events : []);
+                }
+            });
+
+            const intentsApi = Object.freeze({
+                getLastIntent: (consume = false) => invoke("intents.getLastIntent", { consume: !!consume })
+                    .then((res) => (res && res.hasIntent) ? res.intent : null),
+                openUrl: (url) => {
+                    if (typeof url !== "string" || url.trim().length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "intents.openUrl requires a non-empty url."));
+                    }
+                    return invoke("intents.openUrl", { url: url.trim() }).then(() => true);
+                },
+                shareText: (text, title = undefined) => {
+                    if (text === undefined || text === null) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "intents.shareText requires text."));
+                    }
+                    const payload = { text: String(text) };
+                    if (title !== undefined && title !== null) payload.title = String(title);
+                    return invoke("intents.shareText", payload).then(() => true);
+                },
+                launchApp: (packageName) => {
+                    if (typeof packageName !== "string" || packageName.trim().length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "intents.launchApp requires a packageName."));
+                    }
+                    return invoke("intents.launchApp", { packageName: packageName.trim() }).then((res) => !!(res && res.launched));
+                },
+                sendBroadcast: (action, extras = {}, packageName = undefined) => {
+                    if (typeof action !== "string" || action.trim().length === 0) {
+                        return Promise.reject(createBridgeError("INVALID_ARGS", "intents.sendBroadcast requires an action string."));
+                    }
+                    const payload = { action: action.trim() };
+                    if (extras && typeof extras === "object") payload.extras = extras;
+                    if (packageName !== undefined && packageName !== null) payload.packageName = String(packageName);
+                    return invoke("intents.sendBroadcast", payload).then(() => true);
+                }
+            });
     """.trimIndent()
 
     fun buildUnsupportedStdlibEntries(): String = """
@@ -776,6 +1182,7 @@ internal object JsBootstrapStdlib {
                     clearInterval: () => {}
                 }),
                 http: Object.freeze({
+                    createAbortController: unsupportedBridgeError,
                     request: unsupportedBridgeError,
                     fetch: unsupportedBridgeError,
                     get: unsupportedBridgeError,
@@ -833,6 +1240,33 @@ internal object JsBootstrapStdlib {
                     list: unsupportedBridgeError,
                     cancel: unsupportedBridgeError,
                     cancelAll: unsupportedBridgeError
+                }),
+                env: Object.freeze({
+                    get: unsupportedBridgeError,
+                    has: unsupportedBridgeError,
+                    keys: unsupportedBridgeError,
+                    all: unsupportedBridgeError
+                }),
+                server: Object.freeze({
+                    create: unsupportedBridgeError,
+                    start: unsupportedBridgeError,
+                    stop: unsupportedBridgeError,
+                    list: unsupportedBridgeError,
+                    stopAll: unsupportedBridgeError
+                }),
+                events: Object.freeze({
+                    emit: unsupportedBridgeError,
+                    on: unsupportedBridgeError,
+                    once: unsupportedBridgeError,
+                    off: unsupportedBridgeError,
+                    recent: unsupportedBridgeError
+                }),
+                intents: Object.freeze({
+                    getLastIntent: unsupportedBridgeError,
+                    openUrl: unsupportedBridgeError,
+                    shareText: unsupportedBridgeError,
+                    launchApp: unsupportedBridgeError,
+                    sendBroadcast: unsupportedBridgeError
                 })
     """.trimIndent()
 }

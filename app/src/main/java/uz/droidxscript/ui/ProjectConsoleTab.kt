@@ -16,11 +16,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import uz.droidxscript.runtime.ConsoleEntry
+import uz.droidxscript.runtime.IsolateDiagnostics
 import uz.droidxscript.runtime.RuntimeSnapshot
 import uz.droidxscript.runtime.RuntimeStatus
 
 /**
- * Per-project isolated Console tab.
+ * Per-project isolated Console tab with live diagnostics strip.
  */
 @Composable
 fun ProjectConsoleTab(
@@ -28,10 +29,12 @@ fun ProjectConsoleTab(
     entryPoint: String,
     snapshot: RuntimeSnapshot,
     entries: List<ConsoleEntry>,
+    diagnostics: IsolateDiagnostics? = null,
     onRunEntryClick: () -> Unit,
     onStopClick: () -> Unit,
     onResetClick: () -> Unit,
     onClearClick: () -> Unit,
+    onFeedback: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -64,9 +67,12 @@ fun ProjectConsoleTab(
             }
         }
 
+        IsolateDiagnosticsStrip(diagnostics = diagnostics)
+
         ConsoleOutputPane(
             entries = entries,
             emptyText = "No output in $projectName yet",
+            onFeedback = onFeedback,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),

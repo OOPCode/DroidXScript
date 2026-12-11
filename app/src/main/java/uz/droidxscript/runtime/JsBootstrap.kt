@@ -20,7 +20,7 @@ object JsBootstrap {
         val quotedPortName = JSONObject.quote(bridgePortName)
         val header = if (bridgeEnabled) "(async () => {" else "(() => {"
         val webUtilities = JsBootstrapStdlib.buildWebUtilitiesSection()
-        val modulesSupport = JsBootstrapModules.buildModulesSupportSection()
+        val modulesSupport = JsBootstrapModules.buildModulesSupportSection(bridgeEnabled = bridgeEnabled)
 
         val portSetup = if (bridgeEnabled) {
             val stdlibSection = JsBootstrapStdlib.buildStdlibSection()
@@ -34,6 +34,10 @@ object JsBootstrap {
             const handleToCallbackId = new Map();
             const activeTimers = new Map();
             const lifecycleStopHandlers = [];
+            const serverHandlers = new Map();
+            let pendingServerStarts = 0;
+            const earlyServerRequests = [];
+            const eventListeners = new Map();
 
             function unregisterCallbackByHandle(handleId, callbackIdHint) {
                 const mappedId = handleToCallbackId.get(handleId);
@@ -100,6 +104,36 @@ object JsBootstrap {
                         ).finally(() => {
                             invoke("lifecycle.ackStop", {}).catch(() => {});
                         });
+                    } else if (msg.event === "server_request" && msg.payload && typeof msg.payload.requestId === "string") {
+                        const srvHandler = serverHandlers.get(msg.payload.serverId);
+                        if (!srvHandler) {
+                            if (pendingServerStarts > 0 && earlyServerRequests.length < 32) {
+                                earlyServerRequests.push(msg.payload);
+                                return;
+                            }
+                            invoke("server.respond", {
+                                requestId: msg.payload.requestId,
+                                status: 404,
+                                body: "No handler registered"
+                            }).catch(() => {});
+                            return;
+                        }
+                        dispatchServerRequest(srvHandler, msg.payload);
+                    } else if (msg.event === "bus_event" && msg.payload && typeof msg.payload.topic === "string") {
+                        const evTopic = msg.payload.topic;
+                        for (const [subId, entry] of Array.from(eventListeners.entries())) {
+                            if (entry.topic === "*" || entry.topic === evTopic) {
+                                if (entry.once) {
+                                    eventListeners.delete(subId);
+                                    invoke("events.unsubscribe", { subId: subId }).catch(() => {});
+                                }
+                                try {
+                                    entry.fn(msg.payload);
+                                } catch (evErr) {
+                                    emitConsole("error", ["Event handler error (" + evTopic + "):", evErr]);
+                                }
+                            }
+                        }
                     }
                     return;
                 }
@@ -197,6 +231,10 @@ $modulesSection
                 notifications: notificationsApi,
                 lifecycle: lifecycleApi,
                 scheduler: schedulerApi,
+                env: envApi,
+                server: serverApi,
+                events: eventsApi,
+                intents: intentsApi,
                 require: asyncRequireModule,
                 modules: modulesApi
             });
@@ -504,7 +542,9 @@ $portSetup
         value: Object.freeze({
             adaptResult: adaptResult,
             prepareExecution: prepareExecution,
-            syncModules: syncModules
+            syncModules: syncModules,
+            setModulesEnabled: setModulesEnabled,
+            setCurrentFile: setCurrentFile
         }),
         writable: false,
         enumerable: false,

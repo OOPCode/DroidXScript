@@ -41,6 +41,13 @@ class ScriptJobService : JobService() {
 
         val app = applicationContext as? MainApplication ?: return false
         val sysJobId = params.jobId
+        val maxConcurrent = app.appSettingsStore.settings.value.maxConcurrentBackgroundIsolates
+        val activeBgCount = app.backgroundExecutionManager.state.value.activeProjects.size
+        if (activeBgCount + runningJobIds.size >= maxConcurrent) {
+            Log.w(TAG, "Deferring scheduled job '$jobId': concurrent isolate limit ($maxConcurrent) reached")
+            jobFinished(params, true)
+            return false
+        }
         runningJobIds.add(sysJobId)
 
         val coroutineJob = serviceScope.launch {
@@ -100,6 +107,9 @@ class ScriptJobService : JobService() {
                     },
                     onSessionClosedExtra = { sid ->
                         app.lifecycleRegistry.unregisterSession(sid)
+                        app.localHttpServerManager.releaseSession(sid)
+                        app.eventBus.releaseSession(sid)
+                        app.httpBridgeModule.releaseSession(sid)
                     },
                 )
                 session = jobSession
@@ -122,7 +132,7 @@ class ScriptJobService : JobService() {
                         initialKeepAlive = false,
                     )
 
-                    when (val execRes = jobSession.execute(entryCode)) {
+                    when (val execRes = jobSession.execute(entryCode, filename = meta.entryPoint)) {
                         is ExecutionResult.Success -> {
                             finalState = BackgroundRunState.COMPLETED
                             finalSummary = execRes.value?.take(120)?.let { "Result: $it" } ?: "Completed"

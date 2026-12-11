@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +14,7 @@ import org.junit.Test
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class HttpBridgeModuleTest {
@@ -433,4 +435,210 @@ class HttpBridgeModuleTest {
         }
     }
 
+    @Test
+    fun httpRequest_supportsMultipartFormDataAndExplicitAbort() = runTest {
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val capturedContentType = AtomicReference("")
+        val capturedBody = AtomicReference("")
+
+        val serverThread = thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    thread(isDaemon = true) {
+                        runCatching {
+                            socket.use { s ->
+                                val input = s.getInputStream().bufferedReader(Charsets.UTF_8)
+                                val reqLine = input.readLine() ?: return@use
+                                val path = reqLine.split(" ").getOrElse(1) { "/" }
+                                var contentLength = 0
+                                var ct = ""
+                                while (true) {
+                                    val line = input.readLine() ?: break
+                                    if (line.isEmpty()) break
+                                    if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                        contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                                    } else if (line.startsWith("Content-Type:", ignoreCase = true)) {
+                                        ct = line.substringAfter(":").trim()
+                                    }
+                                }
+                                val bodyBuf = CharArray(contentLength)
+                                var read = 0
+                                while (read < contentLength) {
+                                    val r = input.read(bodyBuf, read, contentLength - read)
+                                    if (r < 0) break
+                                    read += r
+                                }
+                                if (path == "/upload") {
+                                    capturedContentType.set(ct)
+                                    capturedBody.set(String(bodyBuf, 0, read))
+                                    val reply = """{"uploaded":true}""".toByteArray(Charsets.UTF_8)
+                                    val out = s.getOutputStream()
+                                    out.write(
+                                        ("HTTP/1.1 200 OK\r\nContent-Length: ${reply.size}\r\nConnection: close\r\n\r\n")
+                                            .toByteArray(Charsets.US_ASCII)
+                                    )
+                                    out.write(reply)
+                                    out.flush()
+                                } else if (path == "/hang") {
+                                    Thread.sleep(5000)
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Server closed
+            }
+        }
+
+        try {
+            val module = HttpBridgeModule()
+            val dispatcher = BridgeDispatcher(listOf(module))
+            val ctx = BridgeContext("p1", "s1")
+
+            val multipartParts = JSONArray()
+                .put(JSONObject().put("name", "fieldA").put("value", "hello-droidx"))
+                .put(
+                    JSONObject()
+                        .put("name", "fileB")
+                        .put("filename", "sample.txt")
+                        .put("contentType", "text/plain")
+                        .put("base64", Base64.getEncoder().encodeToString("FILE_BYTES".toByteArray(Charsets.UTF_8)))
+                )
+
+            val uploadResp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "m1",
+                        "http.request",
+                        JSONObject()
+                            .put("url", "http://127.0.0.1:$port/upload")
+                            .put("method", "POST")
+                            .put("multipart", multipartParts),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue("Expected multipart upload to succeed: $uploadResp", uploadResp.getBoolean("success"))
+            assertTrue(capturedContentType.get().startsWith("multipart/form-data; boundary=----DroidXBoundary"))
+            assertTrue(capturedBody.get().contains("name=\"fieldA\""))
+            assertTrue(capturedBody.get().contains("hello-droidx"))
+            assertTrue(capturedBody.get().contains("name=\"fileB\"; filename=\"sample.txt\""))
+            assertTrue(capturedBody.get().contains("FILE_BYTES"))
+
+            // Explicit http.abort cancels in-flight /hang promptly
+            val startMs = System.currentTimeMillis()
+            val reqJob = async(Dispatchers.Default) {
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "m2",
+                        "http.request",
+                        JSONObject()
+                            .put("url", "http://127.0.0.1:$port/hang")
+                            .put("requestId", "abort-me-1")
+                            .put("timeoutMs", 10_000),
+                    ),
+                    ctx,
+                )
+            }
+            withContext(Dispatchers.Default) { delay(80) }
+            val abortResp = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request("m3", "http.abort", JSONObject().put("requestId", "abort-me-1")),
+                    ctx,
+                )
+            )
+            assertTrue(abortResp.getJSONObject("result").getBoolean("aborted"))
+            val rawAborted = JSONObject(reqJob.await())
+            assertFalse(rawAborted.getBoolean("success"))
+            assertEquals(BridgeErrorCode.CANCELLED.name, rawAborted.getJSONObject("error").getString("code"))
+            val elapsedMs = System.currentTimeMillis() - startMs
+            assertTrue("Expected abort within 2500ms, took ${elapsedMs}ms", elapsedMs < 2500)
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1000)
+        }
+    }
+
+    @Test
+    fun httpRequest_isolatesAbortRequestIdsAcrossSessions() = runTest {
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    thread(isDaemon = true) {
+                        runCatching {
+                            socket.use { s ->
+                                val input = s.getInputStream().bufferedReader(Charsets.UTF_8)
+                                val reqLine = input.readLine() ?: return@use
+                                while (true) {
+                                    val line = input.readLine() ?: break
+                                    if (line.isEmpty()) break
+                                }
+                                if ("/slow" in reqLine) {
+                                    Thread.sleep(300)
+                                }
+                                val reply = "ok".toByteArray(Charsets.UTF_8)
+                                val out = s.getOutputStream()
+                                out.write(("HTTP/1.1 200 OK\r\nContent-Length: ${reply.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                                out.write(reply)
+                                out.flush()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        val module = HttpBridgeModule()
+        try {
+            val dispatcher = BridgeDispatcher(listOf(module))
+            val ctxA = BridgeContext("p1", "sess-A")
+            val ctxB = BridgeContext("p2", "sess-B")
+
+            val jobA = async(Dispatchers.Default) {
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "1",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$port/slow").put("requestId", "httpreq-1"),
+                    ),
+                    ctxA,
+                )
+            }
+            val jobB = async(Dispatchers.Default) {
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "2",
+                        "http.request",
+                        JSONObject().put("url", "http://127.0.0.1:$port/slow").put("requestId", "httpreq-1"),
+                    ),
+                    ctxB,
+                )
+            }
+            withContext(Dispatchers.Default) { delay(50) }
+            // Aborting httpreq-1 in session A must NOT abort session B's httpreq-1
+            val abortA = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request("3", "http.abort", JSONObject().put("requestId", "httpreq-1")),
+                    ctxA,
+                )
+            )
+            assertTrue(abortA.getJSONObject("result").getBoolean("aborted"))
+            val resA = JSONObject(jobA.await())
+            val resB = JSONObject(jobB.await())
+            assertFalse(resA.getBoolean("success"))
+            assertEquals(BridgeErrorCode.CANCELLED.name, resA.getJSONObject("error").getString("code"))
+            assertTrue("Expected session B request to succeed: $resB", resB.getBoolean("success"))
+        } finally {
+            module.shutdown()
+            runCatching { server.close() }
+            serverThread.join(1000)
+        }
+    }
 }

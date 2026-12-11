@@ -1,6 +1,12 @@
 package uz.droidxscript.reflection
 
+import android.content.BroadcastReceiver
+import android.content.ContentResolver
 import android.content.Context
+import android.database.ContentObserver
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.net.ConnectivityManager
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import java.lang.reflect.Array as ReflectArray
@@ -16,6 +22,7 @@ class InvocationEngine(
     private val methodResolver: MethodResolver,
     private val objectManager: ObjectManager,
     private val typeConverter: TypeConverter,
+    private val asyncCallbackHandler: AsyncCallbackHandler? = null,
 ) {
     fun newInstance(
         sessionId: String,
@@ -88,7 +95,45 @@ class InvocationEngine(
         val result = executeMapped {
             resolved.method.invoke(target, *resolved.args)
         }
+        attachCallbackCleanupIfNeeded(sessionId, target, resolved.method.name, resolved.args)
         return typeConverter.toJs(sessionId, result)
+    }
+
+    private fun attachCallbackCleanupIfNeeded(
+        sessionId: String,
+        target: Any,
+        methodName: String,
+        args: Array<Any?>,
+    ) {
+        val cbHandler = asyncCallbackHandler ?: return
+        when {
+            target is Context && methodName == "registerReceiver" -> {
+                val receiver = args.firstOrNull { it is BroadcastReceiver } as? BroadcastReceiver ?: return
+                cbHandler.addReleaseHookByInstance(sessionId, receiver) {
+                    runCatching { target.unregisterReceiver(receiver) }
+                }
+            }
+            target is ConnectivityManager &&
+                (methodName == "registerDefaultNetworkCallback" || methodName == "registerNetworkCallback") -> {
+                val cb = args.firstOrNull { it is ConnectivityManager.NetworkCallback }
+                    as? ConnectivityManager.NetworkCallback ?: return
+                cbHandler.addReleaseHookByInstance(sessionId, cb) {
+                    runCatching { target.unregisterNetworkCallback(cb) }
+                }
+            }
+            target is ContentResolver && methodName == "registerContentObserver" -> {
+                val obs = args.firstOrNull { it is ContentObserver } as? ContentObserver ?: return
+                cbHandler.addReleaseHookByInstance(sessionId, obs) {
+                    runCatching { target.unregisterContentObserver(obs) }
+                }
+            }
+            target is SensorManager && methodName == "registerListener" -> {
+                val listener = args.firstOrNull { it is SensorEventListener } as? SensorEventListener ?: return
+                cbHandler.addReleaseHookByInstance(sessionId, listener) {
+                    runCatching { target.unregisterListener(listener) }
+                }
+            }
+        }
     }
 
     fun getStaticField(

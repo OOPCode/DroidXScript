@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -45,6 +46,9 @@ import uz.droidxscript.background.ExecutionRunSummary
 import uz.droidxscript.background.ScheduledJobKind
 import uz.droidxscript.background.ScheduledJobRecord
 import uz.droidxscript.projects.ProjectMetadata
+import uz.droidxscript.runtime.ConsoleEntry
+import uz.droidxscript.runtime.IsolateDiagnostics
+import uz.droidxscript.server.ActiveServerInfo
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -62,9 +66,17 @@ fun BackgroundScreen(
     scheduledJobs: List<ScheduledJobRecord>,
     recentRunLogs: List<ExecutionRunSummary>,
     selectedLogText: Pair<ExecutionRunSummary, String>?,
+    activeServers: List<ActiveServerInfo> = emptyList(),
+    liveBgProjectName: String? = null,
+    liveBgConsole: List<ConsoleEntry> = emptyList(),
+    liveBgDiagnostics: IsolateDiagnostics? = null,
     onStartProjectBackground: (String) -> Unit,
     onStopProjectBackground: (String) -> Unit,
     onStopAllBackground: () -> Unit,
+    onStopLocalServer: (String) -> Unit = {},
+    onOpenLiveBgConsole: (ActiveBackgroundProject) -> Unit = {},
+    onCloseLiveBgConsole: () -> Unit = {},
+    onFeedback: (String) -> Unit = {},
     onScheduleJob: (
         projectId: String,
         jobId: String,
@@ -81,6 +93,7 @@ fun BackgroundScreen(
     onClearProjectLogs: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var showScheduleDialog by remember { mutableStateOf(false) }
 
     Column(
@@ -195,6 +208,7 @@ fun BackgroundScreen(
                 ActiveBackgroundCard(
                     item = active,
                     onStopClick = { onStopProjectBackground(active.projectId) },
+                    onLiveConsoleClick = { onOpenLiveBgConsole(active) },
                     onViewLogClick = {
                         onOpenRunLog(
                             ExecutionRunSummary(
@@ -210,6 +224,71 @@ fun BackgroundScreen(
                         )
                     },
                 )
+            }
+        }
+
+        if (activeServers.isNotEmpty()) {
+            Text(
+                text = "Active Local HTTP Servers (${activeServers.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Surface(
+                tonalElevation = 1.dp,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    activeServers.forEachIndexed { idx, srv ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = srv.url,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                val lanText = if (srv.lanUrls.isNotEmpty()) {
+                                    " • LAN: ${srv.lanUrls.joinToString(", ")}"
+                                } else ""
+                                Text(
+                                    text = "Requests: ${srv.requestCount} • Host: ${srv.host}$lanText",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        val copyVal = srv.lanUrls.firstOrNull() ?: srv.url
+                                        copyToClipboard(context, "DroidX Server URL", copyVal)
+                                        onFeedback("Copied $copyVal")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Copy")
+                                }
+                                TextButton(
+                                    onClick = { onStopLocalServer(srv.serverId) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Stop")
+                                }
+                            }
+                        }
+                        if (idx < activeServers.lastIndex) {
+                            HorizontalDivider(thickness = 0.5.dp)
+                        }
+                    }
+                }
             }
         }
 
@@ -476,6 +555,36 @@ fun BackgroundScreen(
             },
         )
     }
+
+    if (liveBgProjectName != null) {
+        AlertDialog(
+            onDismissRequest = onCloseLiveBgConsole,
+            title = { Text("Live Console — $liveBgProjectName") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 200.dp, max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IsolateDiagnosticsStrip(diagnostics = liveBgDiagnostics)
+                    ConsoleOutputPane(
+                        entries = liveBgConsole,
+                        emptyText = "Waiting for background script output...",
+                        onFeedback = onFeedback,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onCloseLiveBgConsole) {
+                    Text("Close")
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -483,6 +592,7 @@ fun BackgroundScreen(
 private fun ActiveBackgroundCard(
     item: ActiveBackgroundProject,
     onStopClick: () -> Unit,
+    onLiveConsoleClick: () -> Unit,
     onViewLogClick: () -> Unit,
 ) {
     Surface(
@@ -515,10 +625,16 @@ private fun ActiveBackgroundCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedButton(
+                        onClick = onLiveConsoleClick,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text("Live")
+                    }
                     OutlinedButton(
                         onClick = onViewLogClick,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text("Log")
                     }
@@ -528,7 +644,7 @@ private fun ActiveBackgroundCard(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError,
                         ),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text("Stop")
                     }
@@ -542,6 +658,7 @@ private fun ActiveBackgroundCard(
                 MiniBadge(item.state.name)
                 if (item.keepAlive) MiniBadge("Keep-Alive")
                 if (item.wakeLockActive) MiniBadge("WakeLock")
+                if (item.restartCount > 0) MiniBadge("Recovery #${item.restartCount}")
                 MiniBadge("Started ${formatRunTime(item.startedAtMs)}")
             }
         }

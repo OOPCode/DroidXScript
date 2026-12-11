@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import uz.droidxscript.projects.ProjectRepository
 import uz.droidxscript.reflection.ReflectionAccessMode
 
 /**
@@ -15,6 +16,7 @@ data class AppSettings(
     val backgroundHeapMb: Int = DEFAULT_BACKGROUND_HEAP_MB,
     val interactiveHeapMb: Int = DEFAULT_INTERACTIVE_HEAP_MB,
     val defaultReflectionMode: ReflectionAccessMode = ReflectionAccessMode.FULL_HOST_ACCESS,
+    val quickTileProjectId: String = ProjectRepository.DEFAULT_PROJECT_ID,
 ) {
     companion object {
         const val MIN_CONCURRENT_BACKGROUND_ISOLATES = 1
@@ -68,6 +70,11 @@ class AppSettingsStore(
         update { it.copy(defaultReflectionMode = mode) }
     }
 
+    fun setQuickTileProjectId(projectId: String) {
+        val clean = projectId.trim().ifEmpty { ProjectRepository.DEFAULT_PROJECT_ID }
+        update { it.copy(quickTileProjectId = clean) }
+    }
+
     private fun loadInitial(): AppSettings {
         val p = prefs ?: return AppSettings()
         val modeRaw = p.getString(KEY_REFLECTION_ACCESS_MODE, null)
@@ -82,6 +89,9 @@ class AppSettingsStore(
                 backgroundHeapMb = p.getInt(KEY_BG_HEAP_MB, AppSettings.DEFAULT_BACKGROUND_HEAP_MB),
                 interactiveHeapMb = p.getInt(KEY_INTERACTIVE_HEAP_MB, AppSettings.DEFAULT_INTERACTIVE_HEAP_MB),
                 defaultReflectionMode = mode,
+                quickTileProjectId = p.getString(KEY_QUICK_TILE_PROJECT_ID, ProjectRepository.DEFAULT_PROJECT_ID)
+                    ?.ifBlank { ProjectRepository.DEFAULT_PROJECT_ID }
+                    ?: ProjectRepository.DEFAULT_PROJECT_ID,
             )
         )
     }
@@ -92,6 +102,7 @@ class AppSettingsStore(
             ?.putInt(KEY_BG_HEAP_MB, value.backgroundHeapMb)
             ?.putInt(KEY_INTERACTIVE_HEAP_MB, value.interactiveHeapMb)
             ?.putString(KEY_REFLECTION_ACCESS_MODE, value.defaultReflectionMode.name)
+            ?.putString(KEY_QUICK_TILE_PROJECT_ID, value.quickTileProjectId)
             ?.apply()
     }
 
@@ -116,5 +127,6 @@ class AppSettingsStore(
         const val KEY_MAX_BG_ISOLATES = "max_concurrent_background_isolates"
         const val KEY_BG_HEAP_MB = "background_heap_mb"
         const val KEY_INTERACTIVE_HEAP_MB = "interactive_heap_mb"
+        const val KEY_QUICK_TILE_PROJECT_ID = "quick_tile_project_id"
     }
 }

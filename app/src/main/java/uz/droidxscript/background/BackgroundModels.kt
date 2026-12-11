@@ -5,7 +5,11 @@ import org.json.JSONObject
 enum class ExecutionTrigger {
     BACKGROUND_SERVICE,
     BOOT_RESTART,
+    WATCHDOG_RESTART,
     SCHEDULED_JOB,
+    SHORTCUT,
+    QUICK_TILE,
+    SHARE_INTENT,
     INTERACTIVE,
 }
 
@@ -31,12 +35,14 @@ data class ActiveBackgroundProject(
     val wakeLockActive: Boolean,
     val lastMessage: String,
     val sessionId: String? = null,
+    val restartCount: Int = 0,
 )
 
 data class BackgroundRuntimeState(
     val activeProjects: List<ActiveBackgroundProject> = emptyList(),
     val maxConcurrent: Int = 4,
     val serviceRunning: Boolean = false,
+    val pendingRecoveryCount: Int = 0,
 )
 
 enum class ScheduledJobKind {

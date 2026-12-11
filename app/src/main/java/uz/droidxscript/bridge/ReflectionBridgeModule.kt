@@ -39,9 +39,11 @@ class ReflectionBridgeModule(
         "android.createCallback" to ::handleCreateCallback,
         "android.createBroadcastReceiver" to ::handleCreateBroadcastReceiver,
         "android.createNetworkCallback" to ::handleCreateNetworkCallback,
+        "android.createContentObserver" to ::handleCreateContentObserver,
         "android.release" to ::handleRelease,
         "android.releaseAll" to ::handleReleaseAll,
         "android.describe" to ::handleDescribe,
+        "android.inspect" to ::handleInspect,
         "android.getAccessMode" to ::handleGetAccessMode,
     )
 
@@ -298,6 +300,19 @@ class ReflectionBridgeModule(
         return descriptor.toJson()
     }
 
+    private suspend fun handleCreateContentObserver(
+        context: BridgeContext,
+        @Suppress("UNUSED_PARAMETER") args: JSONObject,
+    ): JSONObject {
+        val descriptor = mapReflectionCall {
+            reflectionRuntime.createContentObserver(
+                requestContext = context.toReflectionContext(),
+                eventSink = callbackSink(context),
+            )
+        }
+        return descriptor.toJson()
+    }
+
     private fun callbackSink(context: BridgeContext): CallbackEventSink {
         return CallbackEventSink { _, callbackId, methodName, args ->
             if (!context.isCancelled()) {
@@ -367,6 +382,81 @@ class ReflectionBridgeModule(
             .put("fields", JSONArray(desc.fields))
         if (desc.handleId != null) {
             out.put("handle", desc.handleId)
+        }
+        return out
+    }
+
+    private suspend fun handleInspect(context: BridgeContext, args: JSONObject): JSONObject {
+        val rawHandle = args.opt("handle")
+        val rawClassName = args.opt("className")
+        val inspection = mapReflectionCall {
+            when {
+                rawHandle != null && rawHandle != JSONObject.NULL -> {
+                    val handle = rawHandle as? String
+                    if (handle.isNullOrBlank()) {
+                        throw BridgeException(
+                            BridgeErrorCode.INVALID_ARGS,
+                            "Argument 'handle' must be a non-blank string",
+                        )
+                    }
+                    reflectionRuntime.inspectHandle(context.toReflectionContext(), handle)
+                }
+                rawClassName != null && rawClassName != JSONObject.NULL -> {
+                    val className = rawClassName as? String
+                    if (className.isNullOrBlank()) {
+                        throw BridgeException(
+                            BridgeErrorCode.INVALID_ARGS,
+                            "Argument 'className' must be a non-blank string",
+                        )
+                    }
+                    reflectionRuntime.inspectClass(context.toReflectionContext(), className)
+                }
+                else -> {
+                    throw BridgeException(
+                        BridgeErrorCode.INVALID_ARGS,
+                        "Argument 'className' or 'handle' is required",
+                    )
+                }
+            }
+        }
+        val ctorsJson = JSONArray()
+        for (c in inspection.constructors) {
+            ctorsJson.put(
+                JSONObject()
+                    .put("parameterTypes", JSONArray(c.parameterTypes))
+                    .put("isVarArgs", c.isVarArgs)
+            )
+        }
+        val methodsJson = JSONArray()
+        for (m in inspection.methods) {
+            methodsJson.put(
+                JSONObject()
+                    .put("name", m.name)
+                    .put("parameterTypes", JSONArray(m.parameterTypes))
+                    .put("returnType", m.returnType)
+                    .put("isStatic", m.isStatic)
+                    .put("isVarArgs", m.isVarArgs)
+            )
+        }
+        val fieldsJson = JSONArray()
+        for (f in inspection.fields) {
+            fieldsJson.put(
+                JSONObject()
+                    .put("name", f.name)
+                    .put("type", f.type)
+                    .put("isStatic", f.isStatic)
+                    .put("isFinal", f.isFinal)
+            )
+        }
+        val out = JSONObject()
+            .put("className", inspection.className)
+            .put("isInterface", inspection.isInterface)
+            .put("isEnum", inspection.isEnum)
+            .put("constructors", ctorsJson)
+            .put("methods", methodsJson)
+            .put("fields", fieldsJson)
+        if (inspection.handleId != null) {
+            out.put("handle", inspection.handleId)
         }
         return out
     }

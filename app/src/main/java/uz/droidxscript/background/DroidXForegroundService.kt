@@ -31,6 +31,7 @@ class DroidXForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var stateObserverJob: Job? = null
+    private var systemEventMonitor: SystemEventMonitor? = null
 
     @Volatile
     private var initialBootstrapCompleted = false
@@ -44,11 +45,14 @@ class DroidXForegroundService : Service() {
         val app = application as MainApplication
         promoteToForeground(app.backgroundExecutionManager.state.value)
         app.backgroundExecutionManager.setServiceRunning(true)
+        systemEventMonitor = SystemEventMonitor(applicationContext, app.eventBus).also {
+            it.start()
+        }
 
         stateObserverJob = serviceScope.launch {
             app.backgroundExecutionManager.state.collect { bgState ->
                 val count = bgState.activeProjects.size
-                if (count > 0) {
+                if (count > 0 || bgState.pendingRecoveryCount > 0) {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTIFICATION_ID, buildOngoingNotification(bgState))
                 } else if (initialBootstrapCompleted && hasPromotedToForeground) {
@@ -79,7 +83,8 @@ class DroidXForegroundService : Service() {
                         app.backgroundExecutionManager.startBootProjects()
                     } finally {
                         initialBootstrapCompleted = true
-                        if (app.backgroundExecutionManager.state.value.activeProjects.isEmpty()) {
+                        val s = app.backgroundExecutionManager.state.value
+                        if (s.activeProjects.isEmpty() && s.pendingRecoveryCount == 0) {
                             stopForegroundAndSelf()
                         }
                     }
@@ -93,7 +98,8 @@ class DroidXForegroundService : Service() {
                         app.backgroundExecutionManager.restoreAfterServiceRestart()
                     } finally {
                         initialBootstrapCompleted = true
-                        if (app.backgroundExecutionManager.state.value.activeProjects.isEmpty()) {
+                        val s = app.backgroundExecutionManager.state.value
+                        if (s.activeProjects.isEmpty() && s.pendingRecoveryCount == 0) {
                             stopForegroundAndSelf()
                         }
                     }
@@ -101,7 +107,8 @@ class DroidXForegroundService : Service() {
             }
             else -> {
                 initialBootstrapCompleted = true
-                if (app.backgroundExecutionManager.state.value.activeProjects.isEmpty()) {
+                val s = app.backgroundExecutionManager.state.value
+                if (s.activeProjects.isEmpty() && s.pendingRecoveryCount == 0) {
                     stopForegroundAndSelf()
                 }
             }
@@ -112,6 +119,8 @@ class DroidXForegroundService : Service() {
 
     override fun onDestroy() {
         val app = application as MainApplication
+        systemEventMonitor?.stop()
+        systemEventMonitor = null
         app.backgroundExecutionManager.setServiceRunning(false)
         stateObserverJob?.cancel()
         serviceScope.cancel()
@@ -142,17 +151,17 @@ class DroidXForegroundService : Service() {
 
     private fun buildOngoingNotification(state: BackgroundRuntimeState): Notification {
         val count = state.activeProjects.size
-        val title = if (count == 0) {
-            "DroidXScript Background Engine"
-        } else if (count == 1) {
-            "Running 1 background project"
-        } else {
-            "Running $count background projects"
+        val title = when {
+            count == 0 && state.pendingRecoveryCount > 0 ->
+                "Recovering ${state.pendingRecoveryCount} background project(s)..."
+            count == 0 -> "DroidXScript Background Engine"
+            count == 1 -> "Running 1 background project"
+            else -> "Running $count background projects"
         }
-        val namesSummary = if (count == 0) {
-            "Preparing background scripts..."
-        } else {
-            state.activeProjects.joinToString(", ") { it.projectName }
+        val namesSummary = when {
+            count == 0 && state.pendingRecoveryCount > 0 -> "Watchdog restart pending..."
+            count == 0 -> "Preparing background scripts..."
+            else -> state.activeProjects.joinToString(", ") { it.projectName }
         }
 
         val openIntent = Intent(this, MainActivity::class.java).apply {
@@ -211,7 +220,8 @@ class DroidXForegroundService : Service() {
 
         fun sync(context: Context) {
             val app = context.applicationContext as? MainApplication ?: return
-            if (app.backgroundExecutionManager.state.value.activeProjects.isEmpty()) {
+            val bg = app.backgroundExecutionManager.state.value
+            if (bg.activeProjects.isEmpty() && bg.pendingRecoveryCount == 0) {
                 return
             }
             val intent = Intent(context, DroidXForegroundService::class.java).apply {

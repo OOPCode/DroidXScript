@@ -4,21 +4,28 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import uz.droidxscript.background.DroidXEventBus
 import uz.droidxscript.background.LifecycleController
 import uz.droidxscript.background.LifecycleRegistry
+import uz.droidxscript.background.ScheduledJobStore
+import uz.droidxscript.bridge.AndroidIntentGateway
 import uz.droidxscript.bridge.AndroidNotificationGateway
 import uz.droidxscript.bridge.BridgeDispatcher
 import uz.droidxscript.bridge.DeviceApiHandler
+import uz.droidxscript.bridge.HttpBridgeModule
+import uz.droidxscript.bridge.IntentGateway
 import uz.droidxscript.bridge.JobSchedulerGateway
 import uz.droidxscript.bridge.NotificationGateway
 import uz.droidxscript.bridge.SchedulerGateway
-import uz.droidxscript.background.ScheduledJobStore
+import uz.droidxscript.platform.LaunchIntentStore
 import uz.droidxscript.platform.PermissionCoordinator
 import uz.droidxscript.platform.UiCoordinator
+import uz.droidxscript.projects.ProjectEnvStore
 import uz.droidxscript.projects.ProjectPolicy
 import uz.droidxscript.projects.ProjectRepository
 import uz.droidxscript.reflection.ReflectionAccessMode
 import uz.droidxscript.reflection.ReflectionRuntime
+import uz.droidxscript.server.LocalHttpServerManager
 import uz.droidxscript.settings.AppSettingsStore
 import uz.droidxscript.storage.ScriptStorageStore
 import uz.droidxscript.storage.WorkspaceFileStore
@@ -48,6 +55,12 @@ class ProjectRuntimeManager(
         scheduledJobStore = ScheduledJobStore(context.applicationContext.filesDir),
     ),
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
+    projectEnvStore: ProjectEnvStore = ProjectEnvStore(projectRepository),
+    private val localHttpServerManager: LocalHttpServerManager = LocalHttpServerManager(),
+    private val eventBus: DroidXEventBus = DroidXEventBus(),
+    launchIntentStore: LaunchIntentStore = LaunchIntentStore(),
+    intentGateway: IntentGateway = AndroidIntentGateway(context.applicationContext),
+    private val httpBridgeModule: HttpBridgeModule = HttpBridgeModule(),
 ) {
     private val appContext = context.applicationContext
     private val replFileStore = WorkspaceFileStore(
@@ -58,6 +71,7 @@ class ProjectRuntimeManager(
     private val policyCache = ConcurrentHashMap<String, ProjectPolicy>()
     private val projectLabels = ConcurrentHashMap<String, String>()
     private val projectSessions = ConcurrentHashMap<String, IsolateSession>()
+    private val sessionAccessOrder = LinkedHashMap<String, Long>(16, 0.75f, true)
 
     private val _replPolicy = MutableStateFlow(
         ProjectPolicy.defaultWithMode(appSettingsStore.settings.value.defaultReflectionMode)
@@ -78,7 +92,19 @@ class ProjectRuntimeManager(
         schedulerGateway = schedulerGateway,
         replFileStore = replFileStore,
         replOwnerId = REPL_OWNER_ID,
+        envStore = projectEnvStore,
+        localHttpServerManager = localHttpServerManager,
+        eventBus = eventBus,
+        launchIntentStore = launchIntentStore,
+        intentGateway = intentGateway,
+        httpBridgeModule = httpBridgeModule,
     )
+
+    private val sessionCleanup: (String) -> Unit = { closedSessionId ->
+        localHttpServerManager.releaseSession(closedSessionId)
+        eventBus.releaseSession(closedSessionId)
+        httpBridgeModule.releaseSession(closedSessionId)
+    }
 
     val replSession: IsolateSession = IsolateSession(
         ownerId = REPL_OWNER_ID,
@@ -94,10 +120,11 @@ class ProjectRuntimeManager(
         maxHeapBytesProvider = {
             appSettingsStore.settings.value.interactiveHeapMb.toLong() * 1024L * 1024L
         },
+        onSessionClosedExtra = sessionCleanup,
     )
 
     fun sessionForProject(projectId: String): IsolateSession {
-        return projectSessions.computeIfAbsent(projectId) {
+        val session = projectSessions.computeIfAbsent(projectId) {
             IsolateSession(
                 ownerId = projectId,
                 labelProvider = { projectLabels[projectId] ?: projectId },
@@ -118,8 +145,31 @@ class ProjectRuntimeManager(
                 maxHeapBytesProvider = {
                     appSettingsStore.settings.value.interactiveHeapMb.toLong() * 1024L * 1024L
                 },
+                onSessionClosedExtra = sessionCleanup,
             )
         }
+        val toEvict = synchronized(sessionAccessOrder) {
+            sessionAccessOrder[projectId] = System.currentTimeMillis()
+            if (projectSessions.size > MAX_IDLE_INTERACTIVE_SESSIONS) {
+                sessionAccessOrder.keys.filter { it != projectId }.firstOrNull { candidateId ->
+                    val candidate = projectSessions[candidateId] ?: return@firstOrNull false
+                    val sid = candidate.currentSessionId()
+                    val status = candidate.snapshot.value.status
+                    status != RuntimeStatus.EXECUTING &&
+                        (sid == null || (timerManager.activeTimerCount(sid) == 0 &&
+                            localHttpServerManager.listServersForSession(sid).isEmpty()))
+                }
+            } else {
+                null
+            }
+        }
+        if (toEvict != null) {
+            synchronized(sessionAccessOrder) {
+                sessionAccessOrder.remove(toEvict)
+            }
+            projectSessions.remove(toEvict)?.close()
+        }
+        return session
     }
 
     suspend fun ensureProjectLoaded(
@@ -152,12 +202,18 @@ class ProjectRuntimeManager(
     }
 
     fun closeProjectSession(projectId: String) {
+        synchronized(sessionAccessOrder) {
+            sessionAccessOrder.remove(projectId)
+        }
         projectSessions.remove(projectId)?.close()
         policyCache.remove(projectId)
         projectLabels.remove(projectId)
     }
 
     fun shutdown() {
+        synchronized(sessionAccessOrder) {
+            sessionAccessOrder.clear()
+        }
         projectSessions.values.toList().forEach { it.close() }
         projectSessions.clear()
         policyCache.clear()
@@ -167,5 +223,6 @@ class ProjectRuntimeManager(
 
     companion object {
         const val REPL_OWNER_ID = "repl"
+        private const val MAX_IDLE_INTERACTIVE_SESSIONS = 6
     }
 }

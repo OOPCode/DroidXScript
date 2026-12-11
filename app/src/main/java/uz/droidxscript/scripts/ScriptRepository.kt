@@ -18,6 +18,7 @@ import java.util.UUID
  * Persists multiple user scripts and workspace metadata (`index.json`) in app-private storage.
  * Adopts existing `main.js` automatically and protects it from deletion.
  */
+@Deprecated("Legacy Phase 1-4 flat script store retained for migration and legacy tests; use ProjectRepository.")
 class ScriptRepository(
     baseDir: File,
 ) {

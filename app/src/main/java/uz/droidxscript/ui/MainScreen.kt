@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import uz.droidxscript.background.ActiveBackgroundProject
 import uz.droidxscript.background.BackgroundRuntimeState
 import uz.droidxscript.background.ExecutionRunSummary
 import uz.droidxscript.background.ScheduledJobRecord
@@ -45,11 +46,14 @@ import uz.droidxscript.platform.PermissionStatusItem
 import uz.droidxscript.projects.BridgeCapability
 import uz.droidxscript.projects.ProjectFileArea
 import uz.droidxscript.projects.StrictAllowlistCategory
+import uz.droidxscript.reflection.ClassInspection
 import uz.droidxscript.reflection.ReflectionAccessMode
 import uz.droidxscript.runtime.ConsoleEntry
+import uz.droidxscript.runtime.IsolateDiagnostics
 import uz.droidxscript.runtime.RuntimeCapabilities
 import uz.droidxscript.runtime.RuntimeSnapshot
 import uz.droidxscript.runtime.RuntimeStatus
+import uz.droidxscript.server.ActiveServerInfo
 import uz.droidxscript.settings.AppSettings
 
 /**
@@ -68,17 +72,25 @@ fun MainScreen(
     headerReflectionMode: ReflectionAccessMode,
     projectSnapshot: RuntimeSnapshot,
     projectConsole: List<ConsoleEntry>,
+    projectDiagnostics: IsolateDiagnostics? = null,
     replInput: String,
     replSnapshot: RuntimeSnapshot,
     replConsole: List<ConsoleEntry>,
     appSettings: AppSettings,
     sandboxCapabilities: RuntimeCapabilities,
     backgroundState: BackgroundRuntimeState,
+    activeServers: List<ActiveServerInfo> = emptyList(),
+    liveBgProjectName: String? = null,
+    liveBgConsole: List<ConsoleEntry> = emptyList(),
+    liveBgDiagnostics: IsolateDiagnostics? = null,
     scheduledJobs: List<ScheduledJobRecord>,
     recentRunLogs: List<ExecutionRunSummary>,
     selectedLogText: Pair<ExecutionRunSummary, String>?,
     permissionItems: List<PermissionStatusItem>,
     isIgnoringBatteryOptimizations: Boolean,
+    inspectedClass: ClassInspection? = null,
+    inspectError: String? = null,
+    isInspectingClass: Boolean = false,
     onSelectSection: (AppSection) -> Unit,
     onSelectProjectTab: (ProjectTab) -> Unit,
     onSelectProject: (String) -> Unit,
@@ -89,6 +101,7 @@ fun MainScreen(
     onImportProjectZipClick: () -> Unit,
     onExportProjectZipClick: () -> Unit,
     onShareProjectClick: () -> Unit,
+    onPinProjectShortcutClick: () -> Unit = {},
     onOpenFile: (ProjectFileArea, String) -> Unit,
     onNewFileClick: (ProjectFileArea) -> Unit,
     onDuplicateFileClick: (ProjectFileArea, String) -> Unit,
@@ -107,7 +120,12 @@ fun MainScreen(
     onStopBackgroundProjectClick: (String) -> Unit,
     onStartBackgroundProjectClick: (String) -> Unit,
     onStopAllBackgroundClick: () -> Unit,
-    onSetProjectBackgroundConfig: (keepAlive: Boolean?, autoStartOnBoot: Boolean?, wakeLock: Boolean?) -> Unit,
+    onStopLocalServerClick: (String) -> Unit = {},
+    onOpenLiveBgConsole: (ActiveBackgroundProject) -> Unit = {},
+    onCloseLiveBgConsole: () -> Unit = {},
+    onSetProjectBackgroundConfig: (keepAlive: Boolean?, autoStartOnBoot: Boolean?, wakeLock: Boolean?, restartOnCrash: Boolean?) -> Unit,
+    onSetEnvVariable: (key: String, value: String, isSecret: Boolean) -> Unit = { _, _, _ -> },
+    onRemoveEnvVariable: (key: String) -> Unit = {},
     onScheduleJob: (
         projectId: String,
         jobId: String,
@@ -144,8 +162,11 @@ fun MainScreen(
     onSetBackgroundHeapMb: (Int) -> Unit,
     onSetInteractiveHeapMb: (Int) -> Unit,
     onSetDefaultReflectionMode: (ReflectionAccessMode) -> Unit,
+    onSetQuickTileProject: (String) -> Unit = {},
+    onInspectAndroidClass: (String) -> Unit = {},
+    onRunDocSnippetInRepl: (String) -> Unit = {},
     onDismissDialog: () -> Unit,
-    onConfirmCreateProject: (String) -> Unit,
+    onConfirmCreateProject: (name: String, templateId: String) -> Unit,
     onConfirmRenameProject: (String) -> Unit,
     onConfirmDeleteProject: () -> Unit,
     onConfirmCreateFile: (ProjectFileArea, String) -> Unit,
@@ -200,6 +221,7 @@ fun MainScreen(
                         AppSection.REPL -> "REPL"
                         AppSection.BACKGROUND -> "Background & Jobs"
                         AppSection.PERMISSIONS -> "Permissions"
+                        AppSection.DOCS -> "API Docs & Inspector"
                         AppSection.SETTINGS -> "Settings"
                     },
                     subtitle = if (activeSection == AppSection.PROJECTS) {
@@ -223,6 +245,7 @@ fun MainScreen(
                     onImportFileClick = onImportArbitraryFileClick,
                     onExportZipClick = onExportProjectZipClick,
                     onShareProjectClick = onShareProjectClick,
+                    onPinShortcutClick = onPinProjectShortcutClick,
                     onDeleteProjectClick = onDeleteProjectClick,
                 )
 
@@ -287,6 +310,8 @@ fun MainScreen(
                                             onClearProjectConsoleClick = onClearProjectConsoleClick,
                                             onOpenConsoleClick = { onSelectProjectTab(ProjectTab.CONSOLE) },
                                             onSetProjectBackgroundConfig = onSetProjectBackgroundConfig,
+                                            onSetEnvVariable = onSetEnvVariable,
+                                            onRemoveEnvVariable = onRemoveEnvVariable,
                                             onToggleProjectReflectionMode = onToggleProjectReflectionMode,
                                             onSetCapabilityEnabled = onSetCapabilityEnabled,
                                             onAddStrictAllowlistItem = onAddStrictAllowlistItem,
@@ -313,10 +338,12 @@ fun MainScreen(
                                     entryPoint = workspaceState.activeEntryPoint,
                                     snapshot = projectSnapshot,
                                     entries = projectConsole,
+                                    diagnostics = projectDiagnostics,
                                     onRunEntryClick = onRunEntryClick,
                                     onStopClick = onStopProjectClick,
                                     onResetClick = onResetProjectClick,
                                     onClearClick = onClearProjectConsoleClick,
+                                    onFeedback = onFeedback,
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight(),
@@ -356,6 +383,7 @@ fun MainScreen(
                                     editorText = editorText,
                                     projectSnapshot = projectSnapshot,
                                     projectConsole = projectConsole,
+                                    projectDiagnostics = projectDiagnostics,
                                     isRunningInBackground = backgroundState.activeProjects.any {
                                         it.projectId == workspaceState.activeProjectId
                                     },
@@ -375,6 +403,8 @@ fun MainScreen(
                                     onClearProjectConsoleClick = onClearProjectConsoleClick,
                                     onOpenConsoleClick = { onSelectProjectTab(ProjectTab.CONSOLE) },
                                     onSetProjectBackgroundConfig = onSetProjectBackgroundConfig,
+                                    onSetEnvVariable = onSetEnvVariable,
+                                    onRemoveEnvVariable = onRemoveEnvVariable,
                                     onToggleProjectReflectionMode = onToggleProjectReflectionMode,
                                     onSetCapabilityEnabled = onSetCapabilityEnabled,
                                     onAddStrictAllowlistItem = onAddStrictAllowlistItem,
@@ -418,9 +448,17 @@ fun MainScreen(
                         scheduledJobs = scheduledJobs,
                         recentRunLogs = recentRunLogs,
                         selectedLogText = selectedLogText,
+                        activeServers = activeServers,
+                        liveBgProjectName = liveBgProjectName,
+                        liveBgConsole = liveBgConsole,
+                        liveBgDiagnostics = liveBgDiagnostics,
                         onStartProjectBackground = onStartBackgroundProjectClick,
                         onStopProjectBackground = onStopBackgroundProjectClick,
                         onStopAllBackground = onStopAllBackgroundClick,
+                        onStopLocalServer = onStopLocalServerClick,
+                        onOpenLiveBgConsole = onOpenLiveBgConsole,
+                        onCloseLiveBgConsole = onCloseLiveBgConsole,
+                        onFeedback = onFeedback,
                         onScheduleJob = onScheduleJob,
                         onCancelScheduledJob = onCancelScheduledJob,
                         onRefreshClick = onRefreshBackgroundClick,
@@ -442,13 +480,27 @@ fun MainScreen(
                             .weight(1f),
                     )
 
+                    AppSection.DOCS -> ApiDocsScreen(
+                        inspectionResult = inspectedClass,
+                        inspectionError = inspectError,
+                        isInspecting = isInspectingClass,
+                        onInspectClass = onInspectAndroidClass,
+                        onRunSnippetInRepl = onRunDocSnippetInRepl,
+                        onFeedback = onFeedback,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+
                     AppSection.SETTINGS -> SettingsScreen(
                         settings = appSettings,
                         capabilities = sandboxCapabilities,
+                        projects = workspaceState.projects,
                         onSetMaxBackgroundIsolates = onSetMaxBackgroundIsolates,
                         onSetBackgroundHeapMb = onSetBackgroundHeapMb,
                         onSetInteractiveHeapMb = onSetInteractiveHeapMb,
                         onSetDefaultReflectionMode = onSetDefaultReflectionMode,
+                        onSetQuickTileProject = onSetQuickTileProject,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
@@ -477,6 +529,7 @@ private fun ProjectPaneContent(
     editorText: String,
     projectSnapshot: RuntimeSnapshot,
     projectConsole: List<ConsoleEntry>,
+    projectDiagnostics: IsolateDiagnostics? = null,
     isRunningInBackground: Boolean,
     showLatestOutputPreview: Boolean,
     onCodeChanged: (String) -> Unit,
@@ -491,7 +544,9 @@ private fun ProjectPaneContent(
     onResetProjectClick: () -> Unit,
     onClearProjectConsoleClick: () -> Unit,
     onOpenConsoleClick: () -> Unit,
-    onSetProjectBackgroundConfig: (keepAlive: Boolean?, autoStartOnBoot: Boolean?, wakeLock: Boolean?) -> Unit,
+    onSetProjectBackgroundConfig: (keepAlive: Boolean?, autoStartOnBoot: Boolean?, wakeLock: Boolean?, restartOnCrash: Boolean?) -> Unit,
+    onSetEnvVariable: (key: String, value: String, isSecret: Boolean) -> Unit,
+    onRemoveEnvVariable: (key: String) -> Unit,
     onToggleProjectReflectionMode: () -> Unit,
     onSetCapabilityEnabled: (BridgeCapability, Boolean) -> Unit,
     onAddStrictAllowlistItem: (StrictAllowlistCategory, String) -> Unit,
@@ -533,10 +588,12 @@ private fun ProjectPaneContent(
             entryPoint = workspaceState.activeEntryPoint,
             snapshot = projectSnapshot,
             entries = projectConsole,
+            diagnostics = projectDiagnostics,
             onRunEntryClick = onRunEntryClick,
             onStopClick = onStopProjectClick,
             onResetClick = onResetProjectClick,
             onClearClick = onClearProjectConsoleClick,
+            onFeedback = onFeedback,
         )
         ProjectTab.POLICY -> ProjectPolicyTab(
             projectName = workspaceState.activeProjectName,
@@ -544,9 +601,14 @@ private fun ProjectPaneContent(
             keepAlive = workspaceState.activeKeepAlive,
             autoStartOnBoot = workspaceState.activeAutoStartOnBoot,
             wakeLock = workspaceState.activeWakeLock,
-            onSetKeepAlive = { enabled -> onSetProjectBackgroundConfig(enabled, null, null) },
-            onSetAutoStartOnBoot = { enabled -> onSetProjectBackgroundConfig(null, enabled, null) },
-            onSetWakeLock = { enabled -> onSetProjectBackgroundConfig(null, null, enabled) },
+            restartOnCrash = workspaceState.activeRestartOnCrash,
+            envEntries = workspaceState.activeEnvEntries,
+            onSetKeepAlive = { enabled -> onSetProjectBackgroundConfig(enabled, null, null, null) },
+            onSetAutoStartOnBoot = { enabled -> onSetProjectBackgroundConfig(null, enabled, null, null) },
+            onSetWakeLock = { enabled -> onSetProjectBackgroundConfig(null, null, enabled, null) },
+            onSetRestartOnCrash = { enabled -> onSetProjectBackgroundConfig(null, null, null, enabled) },
+            onSetEnvVariable = onSetEnvVariable,
+            onRemoveEnvVariable = onRemoveEnvVariable,
             onToggleReflectionMode = onToggleProjectReflectionMode,
             onSetCapabilityEnabled = onSetCapabilityEnabled,
             onAddAllowlistItem = onAddStrictAllowlistItem,
@@ -597,6 +659,7 @@ private fun TopBarHeader(
     onImportFileClick: () -> Unit,
     onExportZipClick: () -> Unit,
     onShareProjectClick: () -> Unit,
+    onPinShortcutClick: () -> Unit,
     onDeleteProjectClick: () -> Unit,
 ) {
     var overflowExpanded by remember { mutableStateOf(false) }
@@ -733,6 +796,10 @@ private fun TopBarHeader(
                         DropdownMenuItem(
                             text = { Text("Share Project (.zip)") },
                             onClick = { overflowExpanded = false; onShareProjectClick() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Pin to Home Screen") },
+                            onClick = { overflowExpanded = false; onPinShortcutClick() },
                         )
                         DropdownMenuItem(
                             text = {

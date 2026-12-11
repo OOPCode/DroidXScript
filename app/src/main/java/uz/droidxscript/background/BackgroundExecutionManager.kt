@@ -12,6 +12,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,24 +25,30 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import uz.droidxscript.bridge.BridgeDispatcher
 import uz.droidxscript.bridge.DeviceApiHandler
+import uz.droidxscript.bridge.HttpBridgeModule
+import uz.droidxscript.bridge.IntentGateway
+import uz.droidxscript.bridge.AndroidIntentGateway
 import uz.droidxscript.bridge.NotificationGateway
 import uz.droidxscript.bridge.SchedulerGateway
+import uz.droidxscript.platform.LaunchIntentStore
 import uz.droidxscript.platform.PermissionCoordinator
 import uz.droidxscript.platform.UiCoordinator
+import uz.droidxscript.projects.ProjectEnvStore
 import uz.droidxscript.projects.ProjectFileArea
 import uz.droidxscript.projects.ProjectPolicy
 import uz.droidxscript.projects.ProjectRepository
 import uz.droidxscript.reflection.ReflectionRuntime
 import uz.droidxscript.runtime.BridgeDispatcherFactory
 import uz.droidxscript.runtime.ConsoleEntry
-import uz.droidxscript.runtime.ConsoleLevel
 import uz.droidxscript.runtime.ExecutionResult
+import uz.droidxscript.runtime.IsolateDiagnostics
 import uz.droidxscript.runtime.IsolateSession
 import uz.droidxscript.runtime.ProjectRuntimeManager
 import uz.droidxscript.runtime.RuntimeStatus
 import uz.droidxscript.runtime.SandboxProvider
 import uz.droidxscript.runtime.ScriptExecutor
 import uz.droidxscript.runtime.TimerManager
+import uz.droidxscript.server.LocalHttpServerManager
 import uz.droidxscript.settings.AppSettingsStore
 import uz.droidxscript.storage.ScriptStorageStore
 import uz.droidxscript.storage.WorkspaceFileStore
@@ -66,18 +73,26 @@ class BackgroundExecutionManager(
     private val uiCoordinator: UiCoordinator,
     permissionCoordinator: PermissionCoordinator,
     deviceApiHandler: DeviceApiHandler,
-    notificationGateway: NotificationGateway,
+    private val notificationGateway: NotificationGateway,
     private val lifecycleRegistry: LifecycleRegistry,
     schedulerGateway: SchedulerGateway,
     private val executionLogStore: ExecutionLogStore,
     private val activeBackgroundRegistry: ActiveBackgroundRegistry,
     private val scriptExecutor: ScriptExecutor = ScriptExecutor(),
+    private val projectEnvStore: ProjectEnvStore = ProjectEnvStore(projectRepository),
+    private val localHttpServerManager: LocalHttpServerManager = LocalHttpServerManager(),
+    private val eventBus: DroidXEventBus = DroidXEventBus(),
+    launchIntentStore: LaunchIntentStore = LaunchIntentStore(),
+    intentGateway: IntentGateway = AndroidIntentGateway(context.applicationContext),
+    private val httpBridgeModule: HttpBridgeModule = HttpBridgeModule(),
 ) {
     private val appContext = context.applicationContext
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val stateMutex = Mutex()
     private val runSeq = AtomicLong(0L)
     private val policyCache = ConcurrentHashMap<String, ProjectPolicy>()
+    private val crashRestartCounts = ConcurrentHashMap<String, Int>()
+    private val pendingRecoveryJobs = ConcurrentHashMap<String, Job>()
 
     private class ActiveRunHandle(
         val projectId: String,
@@ -96,6 +111,7 @@ class BackgroundExecutionManager(
         var stopReason: String? = null,
         var job: Job? = null,
         var wakeLock: PowerManager.WakeLock? = null,
+        var restartCount: Int = 0,
     ) {
         fun toPublicModel(): ActiveBackgroundProject = ActiveBackgroundProject(
             projectId = projectId,
@@ -109,6 +125,7 @@ class BackgroundExecutionManager(
             wakeLockActive = wakeLockActive,
             lastMessage = lastMessage,
             sessionId = session.currentSessionId(),
+            restartCount = restartCount,
         )
     }
 
@@ -139,6 +156,12 @@ class BackgroundExecutionManager(
             baseDir = File(appContext.filesDir, ProjectRuntimeManager.REPL_OWNER_ID),
             dirName = "data",
         ),
+        envStore = projectEnvStore,
+        localHttpServerManager = localHttpServerManager,
+        eventBus = eventBus,
+        launchIntentStore = launchIntentStore,
+        intentGateway = intentGateway,
+        httpBridgeModule = httpBridgeModule,
     )
 
     init {
@@ -156,18 +179,23 @@ class BackgroundExecutionManager(
         trigger: ExecutionTrigger = ExecutionTrigger.BACKGROUND_SERVICE,
         ensureForegroundService: Boolean = true,
     ): ActiveBackgroundProject {
+        pendingRecoveryJobs.remove(projectId)?.cancel()
+        if (trigger != ExecutionTrigger.WATCHDOG_RESTART) {
+            crashRestartCounts.remove(projectId)
+        }
         val meta = projectRepository.getProject(projectId)
         val initialPolicy = projectRepository.loadPolicy(projectId)
         policyCache[projectId] = initialPolicy
         val entryCode = projectRepository.readFileText(projectId, ProjectFileArea.SRC, meta.entryPoint)
 
         val (handle, alreadyRunning) = stateMutex.withLock {
-            val existing = activeRuns[projectId]
+            val existing = synchronized(activeRuns) { activeRuns[projectId] }
             if (existing != null) {
                 return@withLock existing to true
             }
             val limit = appSettingsStore.settings.value.maxConcurrentBackgroundIsolates
-            if (activeRuns.size >= limit) {
+            val currentCount = synchronized(activeRuns) { activeRuns.size }
+            if (currentCount >= limit) {
                 throw IllegalStateException(
                     "Background limit reached ($limit/$limit parallel isolates running). Stop a running project or increase limit in Settings."
                 )
@@ -202,6 +230,9 @@ class BackgroundExecutionManager(
                 },
                 onSessionClosedExtra = { closedSid ->
                     lifecycleRegistry.unregisterSession(closedSid)
+                    localHttpServerManager.releaseSession(closedSid)
+                    eventBus.releaseSession(closedSid)
+                    httpBridgeModule.releaseSession(closedSid)
                 },
             )
 
@@ -217,7 +248,12 @@ class BackgroundExecutionManager(
                 state = BackgroundRunState.STARTING,
                 keepAlive = meta.keepAlive,
                 wakeLockActive = false,
-                lastMessage = "Starting isolate...",
+                lastMessage = if (trigger == ExecutionTrigger.WATCHDOG_RESTART) {
+                    "Watchdog recovery restart #${crashRestartCounts[projectId] ?: 1}..."
+                } else {
+                    "Starting isolate..."
+                },
+                restartCount = crashRestartCounts[projectId] ?: 0,
             )
 
             executionLogStore.startRun(
@@ -228,7 +264,9 @@ class BackgroundExecutionManager(
                 trigger = trigger,
                 startedAtMs = created.startedAtMs,
             )
-            activeRuns[projectId] = created
+            synchronized(activeRuns) {
+                activeRuns[projectId] = created
+            }
             activeBackgroundRegistry.addActiveProject(projectId)
             publishStateLocked()
             created to false
@@ -267,16 +305,35 @@ class BackgroundExecutionManager(
         var finalSummary = "Completed"
         var keepRegistryEntryOnFinish = false
         var wakeLock: PowerManager.WakeLock? = null
+        var wakeLockRenewJob: Job? = null
 
         try {
             if (requestWakeLock) {
                 wakeLock = acquirePartialWakeLock(handle.projectId)
                 if (wakeLock != null) {
                     stateMutex.withLock {
-                        if (activeRuns[handle.projectId] === handle) {
-                            handle.wakeLock = wakeLock
-                            handle.wakeLockActive = true
+                        val isActiveHandle = synchronized(activeRuns) {
+                            if (activeRuns[handle.projectId] === handle) {
+                                handle.wakeLock = wakeLock
+                                handle.wakeLockActive = true
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (isActiveHandle) {
                             publishStateLocked()
+                        }
+                    }
+                    val wlRef = wakeLock
+                    wakeLockRenewJob = managerScope.launch {
+                        while (true) {
+                            delay(WAKELOCK_RENEW_INTERVAL_MS)
+                            runCatching {
+                                if (wlRef.isHeld) {
+                                    wlRef.acquire(MAX_WAKELOCK_DURATION_MS)
+                                }
+                            }
                         }
                     }
                     executionLogStore.appendLine(
@@ -305,8 +362,15 @@ class BackgroundExecutionManager(
                 onKeepAliveChanged = { kept ->
                     managerScope.launch {
                         stateMutex.withLock {
-                            if (activeRuns[handle.projectId] === handle) {
-                                handle.keepAlive = kept
+                            val updated = synchronized(activeRuns) {
+                                if (activeRuns[handle.projectId] === handle) {
+                                    handle.keepAlive = kept
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (updated) {
                                 publishStateLocked()
                             }
                         }
@@ -318,22 +382,36 @@ class BackgroundExecutionManager(
             )
 
             stateMutex.withLock {
-                if (activeRuns[handle.projectId] === handle) {
-                    handle.state = BackgroundRunState.RUNNING
-                    handle.lastMessage = "Executing ${handle.entryPoint}..."
+                val updated = synchronized(activeRuns) {
+                    if (activeRuns[handle.projectId] === handle) {
+                        handle.state = BackgroundRunState.RUNNING
+                        handle.lastMessage = "Executing ${handle.entryPoint}..."
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (updated) {
                     publishStateLocked()
                 }
             }
 
-            val result = handle.session.execute(entryCode)
+            val result = handle.session.execute(entryCode, filename = handle.entryPoint)
             when (result) {
                 is ExecutionResult.Success -> {
                     val stayAlive = lifecycleRegistry.isKeepAlive(sid) && !handle.userStopped
                     if (stayAlive) {
                         stateMutex.withLock {
-                            if (activeRuns[handle.projectId] === handle) {
-                                handle.state = BackgroundRunState.KEEP_ALIVE
-                                handle.lastMessage = "Running in keep-alive mode"
+                            val updated = synchronized(activeRuns) {
+                                if (activeRuns[handle.projectId] === handle) {
+                                    handle.state = BackgroundRunState.KEEP_ALIVE
+                                    handle.lastMessage = "Running in keep-alive mode"
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (updated) {
                                 publishStateLocked()
                             }
                         }
@@ -389,6 +467,7 @@ class BackgroundExecutionManager(
             executionLogStore.appendLine(handle.projectId, handle.runId, "ERROR", finalSummary)
         } finally {
             withContext(NonCancellable) {
+                wakeLockRenewJob?.cancel()
                 runCatching {
                     val wl = wakeLock ?: handle.wakeLock
                     if (wl != null && wl.isHeld) {
@@ -400,12 +479,46 @@ class BackgroundExecutionManager(
 
                 runCatching { handle.session.close() }
 
-                stateMutex.withLock {
-                    if (activeRuns[handle.projectId] === handle) {
-                        activeRuns.remove(handle.projectId)
-                        publishStateLocked()
+                var watchdogBackoffMs: Long? = null
+                var watchdogAttempt = 0
+                if (finalState == BackgroundRunState.FAILED && !handle.userStopped) {
+                    val latestMeta = runCatching { projectRepository.getProject(handle.projectId) }.getOrNull()
+                    val ranHealthy = (System.currentTimeMillis() - handle.startedAtMs) >= HEALTHY_UPTIME_RESET_MS
+                    val prevAttempts = if (ranHealthy) 0 else (crashRestartCounts[handle.projectId] ?: 0)
+                    if (latestMeta != null && latestMeta.keepAlive && latestMeta.restartOnCrash && prevAttempts < MAX_WATCHDOG_RETRIES) {
+                        watchdogAttempt = prevAttempts + 1
+                        crashRestartCounts[handle.projectId] = watchdogAttempt
+                        watchdogBackoffMs = WATCHDOG_BACKOFF_MS[watchdogAttempt - 1]
+                        keepRegistryEntryOnFinish = true
+                        executionLogStore.appendLine(
+                            handle.projectId,
+                            handle.runId,
+                            "WARN",
+                            "Watchdog: scheduling restart in ${watchdogBackoffMs / 1000}s (attempt $watchdogAttempt/$MAX_WATCHDOG_RETRIES)",
+                        )
+                    } else {
+                        crashRestartCounts.remove(handle.projectId)
+                        if (latestMeta?.keepAlive == true) {
+                            notifyCrash(handle.projectId, handle.projectName, finalSummary)
+                        }
                     }
+                } else if (finalState == BackgroundRunState.COMPLETED || handle.userStopped) {
+                    crashRestartCounts.remove(handle.projectId)
                 }
+
+                if (watchdogBackoffMs != null) {
+                    scheduleWatchdogRestart(handle.projectId, watchdogBackoffMs)
+                }
+
+                stateMutex.withLock {
+                    synchronized(activeRuns) {
+                        if (activeRuns[handle.projectId] === handle) {
+                            activeRuns.remove(handle.projectId)
+                        }
+                    }
+                    publishStateLocked()
+                }
+
                 if (!keepRegistryEntryOnFinish) {
                     activeBackgroundRegistry.removeActiveProject(handle.projectId)
                 }
@@ -415,7 +528,7 @@ class BackgroundExecutionManager(
                     state = finalState,
                     summary = finalSummary,
                 )
-                if (ensureForegroundService) {
+                if (ensureForegroundService && watchdogBackoffMs == null) {
                     runCatching { DroidXForegroundService.sync(appContext) }
                 }
             }
@@ -427,15 +540,18 @@ class BackgroundExecutionManager(
         reason: String = "user_stop",
         removeFromRegistry: Boolean = true,
     ) {
+        pendingRecoveryJobs.remove(projectId)?.cancel()
+        crashRestartCounts.remove(projectId)
         val handle = stateMutex.withLock {
-            val h = activeRuns[projectId]
-            if (h != null) {
-                h.userStopped = true
-                h.stopReason = reason
-                h.state = BackgroundRunState.STOPPING
-                h.lastMessage = "Stopping ($reason)..."
-                publishStateLocked()
+            val h = synchronized(activeRuns) {
+                activeRuns[projectId]?.also {
+                    it.userStopped = true
+                    it.stopReason = reason
+                    it.state = BackgroundRunState.STOPPING
+                    it.lastMessage = "Stopping ($reason)..."
+                }
             }
+            publishStateLocked()
             h
         }
         if (removeFromRegistry) {
@@ -466,7 +582,15 @@ class BackgroundExecutionManager(
 
     suspend fun stopAll(reason: String = "stop_all") {
         activeBackgroundRegistry.clear()
-        val ids = stateMutex.withLock { activeRuns.keys.toList() }
+        for (job in pendingRecoveryJobs.values.toList()) {
+            job.cancel()
+        }
+        pendingRecoveryJobs.clear()
+        crashRestartCounts.clear()
+        val ids = stateMutex.withLock {
+            publishStateLocked()
+            synchronized(activeRuns) { activeRuns.keys.toList() }
+        }
         for (id in ids) {
             stopProject(projectId = id, reason = reason, removeFromRegistry = true)
         }
@@ -527,11 +651,20 @@ class BackgroundExecutionManager(
         return synchronized(activeRuns) { activeRuns[projectId]?.session?.consoleEntries }
     }
 
+    fun diagnosticsFor(projectId: String): IsolateDiagnostics? {
+        return synchronized(activeRuns) { activeRuns[projectId]?.session?.getDiagnostics() }
+    }
+
     internal fun setServiceRunning(running: Boolean) {
         _state.update { it.copy(serviceRunning = running) }
     }
 
     fun shutdown() {
+        for (job in pendingRecoveryJobs.values.toList()) {
+            job.cancel()
+        }
+        pendingRecoveryJobs.clear()
+        crashRestartCounts.clear()
         val handles = synchronized(activeRuns) { activeRuns.values.toList() }
         for (h in handles) {
             runCatching { h.wakeLock?.let { if (it.isHeld) it.release() } }
@@ -562,10 +695,56 @@ class BackgroundExecutionManager(
         val snapshot = synchronized(activeRuns) {
             activeRuns.values.map { it.toPublicModel() }
         }
+        val pendingRecovery = pendingRecoveryJobs.size
         _state.update { cur ->
             cur.copy(
                 activeProjects = snapshot,
                 maxConcurrent = appSettingsStore.settings.value.maxConcurrentBackgroundIsolates,
+                pendingRecoveryCount = pendingRecovery,
+            )
+        }
+    }
+
+    private fun scheduleWatchdogRestart(projectId: String, delayMs: Long) {
+        pendingRecoveryJobs.remove(projectId)?.cancel()
+        val job = managerScope.launch {
+            try {
+                delay(delayMs)
+                pendingRecoveryJobs.remove(projectId)
+                val meta = runCatching { projectRepository.getProject(projectId) }.getOrNull()
+                if (meta == null || !meta.keepAlive || !meta.restartOnCrash) {
+                    stateMutex.withLock { publishStateLocked() }
+                    runCatching { DroidXForegroundService.sync(appContext) }
+                    return@launch
+                }
+                startProject(
+                    projectId = projectId,
+                    trigger = ExecutionTrigger.WATCHDOG_RESTART,
+                    ensureForegroundService = true,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Watchdog restart failed for '$projectId'", t)
+                activeBackgroundRegistry.removeActiveProject(projectId)
+                stateMutex.withLock { publishStateLocked() }
+                runCatching { DroidXForegroundService.sync(appContext) }
+            }
+        }
+        pendingRecoveryJobs[projectId] = job
+    }
+
+    private fun notifyCrash(projectId: String, projectName: String, summary: String) {
+        runCatching {
+            if (!notificationGateway.areNotificationsEnabled()) return
+            notificationGateway.show(
+                scriptId = projectId,
+                logicalId = "crash-$projectId",
+                title = "$projectName crashed in background",
+                body = summary.take(240),
+                priority = "high",
+                ongoing = false,
+                silent = false,
             )
         }
     }
@@ -574,5 +753,9 @@ class BackgroundExecutionManager(
         private const val TAG = "DroidXBgEngine"
         const val ON_STOP_GRACE_MS = 1500L
         private const val MAX_WAKELOCK_DURATION_MS = 60L * 60_000L
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 45L * 60_000L
+        private const val HEALTHY_UPTIME_RESET_MS = 30_000L
+        private const val MAX_WATCHDOG_RETRIES = 3
+        private val WATCHDOG_BACKOFF_MS = longArrayOf(5_000L, 15_000L, 60_000L)
     }
 }

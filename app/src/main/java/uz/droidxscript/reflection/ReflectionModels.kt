@@ -80,3 +80,48 @@ data class HandleDescription(
     val methods: List<String>,
     val fields: List<String>,
 )
+
+/**
+ * Diagnostic statistics for handles, callbacks, and effective access mode of an active session.
+ */
+data class ReflectionSessionStats(
+    val sessionId: String,
+    val accessMode: ReflectionAccessMode,
+    val activeHandles: Int,
+    val maxHandles: Int,
+    val activeCallbacks: Int,
+    val maxCallbacks: Int,
+)
+
+data class ConstructorSignatureInfo(
+    val parameterTypes: List<String>,
+    val isVarArgs: Boolean,
+)
+
+data class MethodSignatureInfo(
+    val name: String,
+    val parameterTypes: List<String>,
+    val returnType: String,
+    val isStatic: Boolean,
+    val isVarArgs: Boolean,
+)
+
+data class FieldSignatureInfo(
+    val name: String,
+    val type: String,
+    val isStatic: Boolean,
+    val isFinal: Boolean,
+)
+
+/**
+ * Full public class inspection result including constructors, method signatures, and fields.
+ */
+data class ClassInspection(
+    val handleId: String?,
+    val className: String,
+    val isInterface: Boolean,
+    val isEnum: Boolean,
+    val constructors: List<ConstructorSignatureInfo>,
+    val methods: List<MethodSignatureInfo>,
+    val fields: List<FieldSignatureInfo>,
+)

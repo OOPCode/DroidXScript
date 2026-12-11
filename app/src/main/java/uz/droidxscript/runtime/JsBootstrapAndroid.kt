@@ -6,6 +6,15 @@ package uz.droidxscript.runtime
 internal object JsBootstrapAndroid {
 
     fun buildAndroidSection(): String = """
+            const liveNonCallbackHandles = new Set();
+            const handleGcRegistry = (typeof FinalizationRegistry === "function")
+                ? new FinalizationRegistry((handleId) => {
+                    if (liveNonCallbackHandles.delete(handleId)) {
+                        invoke("android.release", { handle: handleId }).catch(() => {});
+                    }
+                })
+                : null;
+
             function createHandleProxy(handleId, className, callbackId = null) {
                 const target = Object.freeze({
                     __droidxHandle: handleId,
@@ -37,6 +46,7 @@ internal object JsBootstrapAndroid {
                         }
                         if (prop === "${'$'}release") {
                             return () => {
+                                liveNonCallbackHandles.delete(t.__droidxHandle);
                                 return invoke("android.release", { handle: t.__droidxHandle }).then((res) => {
                                     const released = !!(res && res.released);
                                     if (released) {
@@ -82,6 +92,9 @@ internal object JsBootstrapAndroid {
                         if (prop === "${'$'}describe") {
                             return () => invoke("android.describe", { handle: t.__droidxHandle });
                         }
+                        if (prop === "${'$'}inspect") {
+                            return () => invoke("android.inspect", { handle: t.__droidxHandle });
+                        }
                         if (prop === "${'$'}invoke") {
                             return (methodName, args = [], options = undefined) => {
                                 if (typeof methodName !== "string" || methodName.length === 0) {
@@ -110,6 +123,10 @@ internal object JsBootstrapAndroid {
                     }
                 });
                 handleProxies.add(proxy);
+                if (!callbackId && handleGcRegistry) {
+                    liveNonCallbackHandles.add(handleId);
+                    handleGcRegistry.register(proxy, handleId, proxy);
+                }
                 return proxy;
             }
 
@@ -177,6 +194,9 @@ internal object JsBootstrapAndroid {
                         }
                         if (prop === "${'$'}describe") {
                             return () => invoke("android.describe", { className: t.className });
+                        }
+                        if (prop === "${'$'}inspect") {
+                            return () => invoke("android.inspect", { className: t.className });
                         }
                         if (prop === "${'$'}invoke") {
                             return (methodName, args = [], options = undefined) => {
@@ -505,6 +525,25 @@ internal object JsBootstrapAndroid {
                         return wrapAndroidValue(res);
                     });
                 },
+                createContentObserver: (onChange) => {
+                    const handler = typeof onChange === "function"
+                        ? onChange
+                        : (onChange && typeof onChange.onChange === "function" ? onChange : null);
+                    if (!handler) {
+                        return Promise.reject(
+                            createBridgeError("INVALID_ARGS", "createContentObserver requires an onChange function.")
+                        );
+                    }
+                    return invoke("android.createContentObserver", {}).then((res) => {
+                        if (res && typeof res.callbackId === "string") {
+                            callbackHandlers.set(res.callbackId, handler);
+                            if (typeof res.__droidxHandle === "string") {
+                                handleToCallbackId.set(res.__droidxHandle, res.callbackId);
+                            }
+                        }
+                        return wrapAndroidValue(res);
+                    });
+                },
                 using: async (fn) => {
                     if (typeof fn !== "function") {
                         throw createBridgeError("INVALID_ARGS", "droidx.android.using requires a function.");
@@ -537,6 +576,7 @@ internal object JsBootstrapAndroid {
                     } catch (err) {
                         return Promise.reject(err);
                     }
+                    liveNonCallbackHandles.delete(handleId);
                     const callbackIdHint = (handleOrId && typeof handleOrId === "object" && typeof handleOrId.${'$'}callbackId === "string")
                         ? handleOrId.${'$'}callbackId
                         : null;
@@ -549,6 +589,7 @@ internal object JsBootstrapAndroid {
                     });
                 },
                 releaseAll: () => invoke("android.releaseAll", {}).then((res) => {
+                    liveNonCallbackHandles.clear();
                     callbackHandlers.clear();
                     handleToCallbackId.clear();
                     return res ? res.releasedCount : 0;
@@ -561,6 +602,25 @@ internal object JsBootstrapAndroid {
                         return Promise.reject(err);
                     }
                     return invoke("android.describe", { handle: handleId });
+                },
+                inspect: (target) => {
+                    if (typeof target === "string" && target.trim().length > 0) {
+                        return invoke("android.inspect", { className: target.trim() });
+                    }
+                    if (target && typeof target === "object") {
+                        if (typeof target.${'$'}handle === "string" && target.${'$'}handle.length > 0) {
+                            return invoke("android.inspect", { handle: target.${'$'}handle });
+                        }
+                        if (typeof target.__droidxHandle === "string" && target.__droidxHandle.length > 0) {
+                            return invoke("android.inspect", { handle: target.__droidxHandle });
+                        }
+                        if (typeof target.${'$'}className === "string" && target.${'$'}className.length > 0) {
+                            return invoke("android.inspect", { className: target.${'$'}className });
+                        }
+                    }
+                    return Promise.reject(
+                        createBridgeError("INVALID_ARGS", "inspect requires a non-empty className string or native handle.")
+                    );
                 },
                 getAccessMode: () => invoke("android.getAccessMode", {}).then((res) => res ? res.mode : "UNKNOWN"),
                 class: (className) => createClassProxy(className),
@@ -588,10 +648,12 @@ internal object JsBootstrapAndroid {
                     createCallback: unsupportedBridgeError,
                     createBroadcastReceiver: unsupportedBridgeError,
                     createNetworkCallback: unsupportedBridgeError,
+                    createContentObserver: unsupportedBridgeError,
                     using: unsupportedBridgeError,
                     release: unsupportedBridgeError,
                     releaseAll: unsupportedBridgeError,
                     describe: unsupportedBridgeError,
+                    inspect: unsupportedBridgeError,
                     getAccessMode: unsupportedBridgeError,
                     class: (className) => new Proxy(
                         Object.freeze({ className: String(className || "") }),

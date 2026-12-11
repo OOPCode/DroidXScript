@@ -1,6 +1,9 @@
 package uz.droidxscript
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
@@ -794,7 +797,8 @@ class RuntimeIntegrationTest {
                 "android.permission.INTERNET",
                 "android.permission.ACCESS_NETWORK_STATE",
                 "android.permission.VIBRATE",
-                "android.permission.CAMERA"
+                "android.permission.CAMERA",
+                "android.permission.READ_PRIVILEGED_PHONE_STATE"
               ]);
               const reqInternet = await droidx.permissions.request("android.permission.INTERNET");
               return { internet, multi, reqInternet };
@@ -810,7 +814,12 @@ class RuntimeIntegrationTest {
         assertTrue(multi.getBoolean("android.permission.INTERNET"))
         assertTrue(multi.getBoolean("android.permission.ACCESS_NETWORK_STATE"))
         assertTrue(multi.getBoolean("android.permission.VIBRATE"))
-        assertFalse(multi.getBoolean("android.permission.CAMERA"))
+        assertFalse(multi.getBoolean("android.permission.READ_PRIVILEGED_PHONE_STATE"))
+        val expectedCameraGranted = ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        assertEquals(expectedCameraGranted, multi.getBoolean("android.permission.CAMERA"))
         assertTrue(json.getJSONObject("reqInternet").getBoolean("granted"))
     }
 

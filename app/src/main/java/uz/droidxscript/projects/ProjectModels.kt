@@ -26,6 +26,10 @@ enum class BridgeCapability(
     NOTIFICATIONS("notifications", "Notifications", "Post and manage Android notifications via droidx.notifications.*"),
     LIFECYCLE("lifecycle", "Background Lifecycle", "Inspect background state, keep-alive, and onStop hooks"),
     SCHEDULER("scheduler", "Job Scheduler", "Schedule one-shot and periodic JobScheduler jobs via droidx.scheduler.*"),
+    ENV("env", "Environment & Secrets", "Read per-project environment variables and secrets via droidx.env.*"),
+    SERVER("server", "Local HTTP Server", "Host localhost/LAN HTTP endpoints via droidx.server.*"),
+    INTENTS("intents", "Android Intents & Sharing", "Open URLs, share text, and inspect launch/share intents via droidx.intents.*"),
+    EVENTS("events", "Event Bus & System Triggers", "Emit and subscribe to inter-project and system events via droidx.events.*"),
     ANDROID_REFLECTION("android", "Android API Reflection", "Direct access to Android/JVM APIs via droidx.android.*");
 
     companion object {
@@ -167,12 +171,19 @@ data class ProjectPolicy(
         .put("strictAllowlist", strictAllowlist.toJson())
 
     companion object {
-        const val POLICY_SCHEMA_VERSION = 2
+        const val POLICY_SCHEMA_VERSION = 3
 
         private val V2_ADDED_CAPABILITIES = setOf(
             BridgeCapability.NOTIFICATIONS,
             BridgeCapability.LIFECYCLE,
             BridgeCapability.SCHEDULER,
+        )
+
+        private val V3_ADDED_CAPABILITIES = setOf(
+            BridgeCapability.ENV,
+            BridgeCapability.SERVER,
+            BridgeCapability.INTENTS,
+            BridgeCapability.EVENTS,
         )
 
         fun defaultWithMode(mode: ReflectionAccessMode): ProjectPolicy = ProjectPolicy(reflectionMode = mode)
@@ -195,8 +206,11 @@ data class ProjectPolicy(
                         val cap = BridgeCapability.entries.firstOrNull { it.name == name || it.namespace == name }
                         if (cap != null) parsed.add(cap)
                     }
-                    if (schemaVersion < POLICY_SCHEMA_VERSION) {
+                    if (schemaVersion < 2) {
                         parsed.addAll(V2_ADDED_CAPABILITIES)
+                    }
+                    if (schemaVersion < POLICY_SCHEMA_VERSION) {
+                        parsed.addAll(V3_ADDED_CAPABILITIES)
                     }
                     parsed
                 }
@@ -251,6 +265,7 @@ data class ProjectMetadata(
     val keepAlive: Boolean = false,
     val autoStartOnBoot: Boolean = false,
     val wakeLock: Boolean = false,
+    val restartOnCrash: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -262,6 +277,7 @@ data class ProjectMetadata(
         .put("keepAlive", keepAlive)
         .put("autoStartOnBoot", autoStartOnBoot)
         .put("wakeLock", wakeLock)
+        .put("restartOnCrash", restartOnCrash)
 
     companion object {
         const val DEFAULT_ENTRY_POINT = "main.js"
@@ -277,6 +293,7 @@ data class ProjectMetadata(
                 keepAlive = json.optBoolean("keepAlive", false),
                 autoStartOnBoot = json.optBoolean("autoStartOnBoot", false),
                 wakeLock = json.optBoolean("wakeLock", false),
+                restartOnCrash = json.optBoolean("restartOnCrash", false),
             )
         }
     }

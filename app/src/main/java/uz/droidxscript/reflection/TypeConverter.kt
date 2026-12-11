@@ -131,6 +131,8 @@ class TypeConverter(
             }
             return when {
                 targetType == java.util.List::class.java || targetType == java.util.ArrayList::class.java -> 5
+                targetType == java.util.Set::class.java || targetType == java.util.LinkedHashSet::class.java ||
+                    targetType == java.util.HashSet::class.java -> 8
                 targetType == Collection::class.java || targetType == Iterable::class.java -> 15
                 targetType == Any::class.java -> 90
                 else -> null
@@ -244,6 +246,20 @@ class TypeConverter(
                     list.add(decodeGenericValue(sessionId, value.get(i), depth + 1))
                 }
                 return list
+            }
+            if (targetType.isAssignableFrom(LinkedHashSet::class.java)) {
+                val set = LinkedHashSet<Any?>(value.length())
+                for (i in 0 until value.length()) {
+                    set.add(decodeGenericValue(sessionId, value.get(i), depth + 1))
+                }
+                return set
+            }
+            if (targetType == HashSet::class.java) {
+                val set = HashSet<Any?>(value.length())
+                for (i in 0 until value.length()) {
+                    set.add(decodeGenericValue(sessionId, value.get(i), depth + 1))
+                }
+                return set
             }
             throw incompatibleArg(value, targetType)
         }

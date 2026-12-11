@@ -76,4 +76,23 @@ class ProjectArchiveManagerTest {
         }.toByteArray()
         assertTrue(runCatching { archiveMgr.importProjectFromZip(ByteArrayInputStream(bigBytes)) }.isFailure)
     }
+
+    @Test
+    fun exportAndImportZip_roundTripsSecretsOnlyWhenIncludeSecretsIsTrue() = runTest {
+        val baseDir = tempFolder.newFolder("archive_secrets")
+        val repo = ProjectRepository(baseDir)
+        val envStore = ProjectEnvStore(repo)
+        val archiveMgr = ProjectArchiveManager(repo, envStore)
+
+        val proj = repo.createProject("SecretRoundTrip")
+        envStore.set(proj.id, "API_KEY", "s3cr3t-value", isSecret = true)
+        envStore.set(proj.id, "MODE", "prod", isSecret = false)
+
+        val baos = ByteArrayOutputStream()
+        archiveMgr.exportProjectToZip(proj.id, baos, includeSecrets = true)
+
+        val imported = archiveMgr.importProjectFromZip(ByteArrayInputStream(baos.toByteArray()), "imp")
+        assertEquals("s3cr3t-value", envStore.get(imported.id, "API_KEY")?.value)
+        assertEquals("prod", envStore.get(imported.id, "MODE")?.value)
+    }
 }

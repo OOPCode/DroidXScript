@@ -8,7 +8,6 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import uz.droidxscript.reflection.ReflectionAccessMode
-import uz.droidxscript.scripts.ScriptRepository
 import uz.droidxscript.storage.ScriptStorageStore
 import uz.droidxscript.storage.WorkspaceFileStore
 import java.io.File
@@ -55,6 +54,7 @@ class ProjectRepository(
         name: String,
         initialPolicy: ProjectPolicy = ProjectPolicy.defaultWithMode(defaultReflectionModeProvider()),
         initialMainCode: String = DEFAULT_NEW_PROJECT_CODE,
+        template: ProjectTemplate? = null,
     ): ProjectMetadata = withContext(Dispatchers.IO) {
         mutex.withLock {
             val entries = ensureInitializedLocked().toMutableList()
@@ -68,13 +68,33 @@ class ProjectRepository(
                 isDefault = false,
                 createdAtMs = now,
                 updatedAtMs = now,
+                keepAlive = template?.keepAlive ?: false,
+                restartOnCrash = template?.restartOnCrash ?: false,
             )
             val projectDir = resolveProjectDirLocked(id)
             ensureProjectStructureLocked(projectDir)
             writeTextAtomicLocked(File(projectDir, PROJECT_META_FILE), meta.toJson().toString(2))
             writeTextAtomicLocked(File(projectDir, POLICY_FILE), initialPolicy.toJson().toString(2))
+            val mainContent = if (template != null && initialMainCode == DEFAULT_NEW_PROJECT_CODE) {
+                template.mainCode
+            } else {
+                initialMainCode
+            }
             val mainFile = resolveAreaFileLocked(projectDir, ProjectFileArea.SRC, meta.entryPoint)
-            writeTextAtomicLocked(mainFile, initialMainCode)
+            writeTextAtomicLocked(mainFile, mainContent)
+
+            if (template != null) {
+                for ((rel, content) in template.extraSrcFiles) {
+                    val clean = normalizeRelativePath(rel)
+                    if (!clean.equals(meta.entryPoint, ignoreCase = true)) {
+                        writeTextAtomicLocked(resolveAreaFileLocked(projectDir, ProjectFileArea.SRC, clean), content)
+                    }
+                }
+                for ((rel, content) in template.extraDataFiles) {
+                    val clean = normalizeRelativePath(rel)
+                    writeTextAtomicLocked(resolveAreaFileLocked(projectDir, ProjectFileArea.DATA, clean), content)
+                }
+            }
 
             entries.add(meta)
             writeIndexLocked(entries)
@@ -180,6 +200,7 @@ class ProjectRepository(
         keepAlive: Boolean? = null,
         autoStartOnBoot: Boolean? = null,
         wakeLock: Boolean? = null,
+        restartOnCrash: Boolean? = null,
     ): ProjectMetadata = withContext(Dispatchers.IO) {
         mutex.withLock {
             val entries = ensureInitializedLocked().toMutableList()
@@ -190,6 +211,7 @@ class ProjectRepository(
                 keepAlive = keepAlive ?: cur.keepAlive,
                 autoStartOnBoot = autoStartOnBoot ?: cur.autoStartOnBoot,
                 wakeLock = wakeLock ?: cur.wakeLock,
+                restartOnCrash = restartOnCrash ?: cur.restartOnCrash,
                 updatedAtMs = System.currentTimeMillis(),
             )
             entries[idx] = updated
@@ -627,12 +649,19 @@ class ProjectRepository(
         return File(projectDir, LOGS_DIR_NAME).apply { mkdirs() }
     }
 
+    fun envFileForProject(projectId: String): File {
+        val projectDir = resolveProjectDirLocked(projectId)
+        projectDir.mkdirs()
+        return File(projectDir, ENV_FILE)
+    }
+
     internal suspend fun createImportedProject(
         preferredName: String,
         entryPoint: String,
         keepAlive: Boolean,
         autoStartOnBoot: Boolean,
         wakeLock: Boolean,
+        restartOnCrash: Boolean = false,
         policy: ProjectPolicy,
         srcFiles: Map<String, ByteArray>,
         dataFiles: Map<String, ByteArray>,
@@ -662,6 +691,7 @@ class ProjectRepository(
                 keepAlive = keepAlive,
                 autoStartOnBoot = autoStartOnBoot,
                 wakeLock = wakeLock,
+                restartOnCrash = restartOnCrash,
             )
 
             val projectDir = resolveProjectDirLocked(id)
@@ -723,8 +753,8 @@ class ProjectRepository(
         ensureProjectStructureLocked(defaultDir)
 
         var migratedMainContent: String? = null
-        val legacyScriptsDir = File(baseDir, ScriptRepository.SCRIPTS_DIR_NAME)
-        val legacyIndexFile = File(legacyScriptsDir, ScriptRepository.INDEX_FILE_NAME)
+        val legacyScriptsDir = File(baseDir, LEGACY_SCRIPTS_DIR_NAME)
+        val legacyIndexFile = File(legacyScriptsDir, LEGACY_INDEX_FILE_NAME)
 
         if (legacyIndexFile.exists()) {
             runCatching {
@@ -751,11 +781,11 @@ class ProjectRepository(
         }
 
         if (migratedMainContent == null) {
-            val legacyMain = File(legacyScriptsDir, ScriptRepository.MAIN_SCRIPT_FILE_NAME)
+            val legacyMain = File(legacyScriptsDir, LEGACY_MAIN_SCRIPT_FILE_NAME)
             val mainContent = if (legacyMain.exists() && legacyMain.isFile) {
                 legacyMain.readText(Charsets.UTF_8)
             } else {
-                ScriptRepository.DEFAULT_SCRIPT
+                ProjectTemplates.DEFAULT_STARTER_SCRIPT
             }
             val destMain = resolveAreaFileLocked(defaultDir, ProjectFileArea.SRC, ProjectMetadata.DEFAULT_ENTRY_POINT)
             if (!destMain.exists()) {
@@ -769,7 +799,7 @@ class ProjectRepository(
         }
 
         val storageDir = File(baseDir, ScriptStorageStore.STORAGE_DIR_NAME)
-        val legacyMainStorage = File(storageDir, "${ScriptRepository.MAIN_SCRIPT_ID}.json")
+        val legacyMainStorage = File(storageDir, "$LEGACY_MAIN_SCRIPT_ID.json")
         val defaultStorage = File(storageDir, "$DEFAULT_PROJECT_ID.json")
         if (legacyMainStorage.exists() && legacyMainStorage.isFile && !defaultStorage.exists()) {
             runCatching {
@@ -1077,8 +1107,14 @@ class ProjectRepository(
         const val INDEX_FILE_NAME = "index.json"
         const val PROJECT_META_FILE = "project.json"
         const val POLICY_FILE = "policy.json"
+        const val ENV_FILE = "env.json"
         const val LOGS_DIR_NAME = "logs"
         const val INDEX_SCHEMA_VERSION = 1
+
+        private const val LEGACY_SCRIPTS_DIR_NAME = "scripts"
+        private const val LEGACY_INDEX_FILE_NAME = "index.json"
+        private const val LEGACY_MAIN_SCRIPT_ID = "main"
+        private const val LEGACY_MAIN_SCRIPT_FILE_NAME = "main.js"
 
         const val DEFAULT_PROJECT_ID = "default"
         const val DEFAULT_PROJECT_NAME = "Default"

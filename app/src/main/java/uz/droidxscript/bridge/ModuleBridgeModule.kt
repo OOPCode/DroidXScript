@@ -70,13 +70,8 @@ class ModuleBridgeModule(
                 BridgeErrorCode.INVALID_ARGS,
                 "Argument 'specifier' must be a non-empty string",
             )
-        val normalized = normalizeSpecifier(rawSpecifier)
-        val candidates = buildList {
-            add(normalized)
-            if (!normalized.endsWith(".js", ignoreCase = true)) {
-                add("$normalized.js")
-            }
-        }
+        val rawParentFilename = args.opt("parentFilename") as? String
+        val candidates = resolveCandidates(rawSpecifier, rawParentFilename)
 
         for (candidate in candidates) {
             val found = sourceProvider.loadSource(context.scriptId, candidate)
@@ -134,7 +129,7 @@ class ModuleBridgeModule(
         }
     }
 
-    private fun normalizeSpecifier(raw: String): String {
+    private fun resolveCandidates(raw: String, rawParentFilename: String?): List<String> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) {
             throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Module specifier must not be blank")
@@ -145,25 +140,54 @@ class ModuleBridgeModule(
                 "Invalid module specifier path: $raw",
             )
         }
-        val segments = trimmed.split('/')
-        val cleanSegments = ArrayList<String>(segments.size)
-        for (segment in segments) {
-            when (segment) {
-                "", "." -> continue
-                ".." -> throw BridgeException(
-                    BridgeErrorCode.ACCESS_DENIED,
-                    "Parent traversal ('..') is not permitted in module specifier: $raw",
-                )
-                else -> cleanSegments.add(segment)
+        val isRelative = trimmed == "." || trimmed == ".." || trimmed.startsWith("./") || trimmed.startsWith("../")
+        val stack = ArrayList<String>()
+        if (isRelative && !rawParentFilename.isNullOrBlank()) {
+            val cleanParent = rawParentFilename.trim().replace('\\', '/').trimStart('/')
+            val slashIdx = cleanParent.lastIndexOf('/')
+            if (slashIdx > 0) {
+                for (seg in cleanParent.substring(0, slashIdx).split('/')) {
+                    if (seg.isNotEmpty() && seg != "." && seg != "..") {
+                        stack.add(seg)
+                    }
+                }
             }
         }
-        if (cleanSegments.isEmpty()) {
+        for (segment in trimmed.split('/')) {
+            when (segment) {
+                "", "." -> continue
+                ".." -> {
+                    if (stack.isEmpty()) {
+                        throw BridgeException(
+                            BridgeErrorCode.ACCESS_DENIED,
+                            "Parent traversal ('..') escapes workspace root: $raw",
+                        )
+                    }
+                    stack.removeAt(stack.lastIndex)
+                }
+                else -> stack.add(segment)
+            }
+        }
+        if (stack.isEmpty()) {
             throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Invalid module specifier: $raw")
         }
-        return cleanSegments.joinToString("/")
+        val cleanPath = stack.joinToString("/")
+        val hasKnownExt = KNOWN_EXTENSIONS.any { cleanPath.endsWith(it, ignoreCase = true) }
+        return buildList {
+            add(cleanPath)
+            if (!hasKnownExt) {
+                for (ext in KNOWN_EXTENSIONS) {
+                    add("$cleanPath$ext")
+                }
+                for (ext in KNOWN_EXTENSIONS) {
+                    add("$cleanPath/index$ext")
+                }
+            }
+        }
     }
 
     companion object {
         const val DEFAULT_MAX_MODULE_BYTES = 512 * 1024
+        private val KNOWN_EXTENSIONS = listOf(".js", ".cjs", ".mjs", ".json")
     }
 }

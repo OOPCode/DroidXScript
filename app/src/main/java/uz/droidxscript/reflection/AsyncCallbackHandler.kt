@@ -37,11 +37,12 @@ class AsyncCallbackHandler(
     private val mainDispatcherProvider: () -> CoroutineDispatcher = { Dispatchers.Main.immediate },
     val maxCallbacksPerSession: Int = DEFAULT_MAX_CALLBACKS_PER_SESSION,
 ) {
-    private data class CallbackRegistration(
+    private class CallbackRegistration(
         val id: String,
         val active: AtomicBoolean,
         @Volatile var handleId: String? = null,
-        val onRelease: () -> Unit = {},
+        @Volatile var instance: Any? = null,
+        val releaseHooks: MutableList<() -> Unit> = mutableListOf(),
     )
 
     private val nextCallbackSeq = AtomicLong(0L)
@@ -115,8 +116,10 @@ class AsyncCallbackHandler(
         val registration = CallbackRegistration(
             id = callbackId,
             active = activeFlag,
-            onRelease = onRelease,
         )
+        if (onRelease != {}) {
+            registration.releaseHooks.add(onRelease)
+        }
 
         synchronized(registrations) {
             registrations.removeAll { !it.active.get() }
@@ -154,11 +157,21 @@ class AsyncCallbackHandler(
             throw t
         }
         registration.handleId = handleDescriptor.handleId
+        registration.instance = instance
         return CallbackHandleDescriptor(
             handleId = handleDescriptor.handleId,
             className = handleDescriptor.className,
             callbackId = callbackId,
         )
+    }
+
+    fun addReleaseHookByInstance(sessionId: String, instance: Any, hook: () -> Unit): Boolean {
+        val list = sessionCallbacks[sessionId] ?: return false
+        synchronized(list) {
+            val reg = list.firstOrNull { it.active.get() && it.instance === instance } ?: return false
+            reg.releaseHooks.add(hook)
+            return true
+        }
     }
 
     fun releaseCallback(sessionId: String, callbackId: String): Boolean {
@@ -170,8 +183,7 @@ class AsyncCallbackHandler(
             }
             found
         } ?: return false
-        target.active.set(false)
-        runCatching { target.onRelease() }
+        runRelease(target)
         return true
     }
 
@@ -184,8 +196,7 @@ class AsyncCallbackHandler(
             }
             found
         } ?: return false
-        target.active.set(false)
-        runCatching { target.onRelease() }
+        runRelease(target)
         return true
     }
 
@@ -207,7 +218,18 @@ class AsyncCallbackHandler(
             copy
         }
         for (reg in snapshot) {
-            runCatching { reg.onRelease() }
+            runRelease(reg)
+        }
+    }
+
+    private fun runRelease(reg: CallbackRegistration) {
+        reg.active.set(false)
+        reg.instance = null
+        val hooks = synchronized(reg.releaseHooks) {
+            reg.releaseHooks.toList().also { reg.releaseHooks.clear() }
+        }
+        for (hook in hooks) {
+            runCatching { hook() }
         }
     }
 

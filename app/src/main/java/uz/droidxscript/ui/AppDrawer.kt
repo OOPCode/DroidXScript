@@ -129,6 +129,17 @@ fun AppDrawerContent(
                 .testTag("drawer_nav_permissions"),
         )
         NavigationDrawerItem(
+            label = { Text("API Docs & Inspector") },
+            selected = activeSection == AppSection.DOCS,
+            onClick = {
+                onSelectSection(AppSection.DOCS)
+                onCloseDrawer()
+            },
+            modifier = Modifier
+                .padding(horizontal = 12.dp)
+                .testTag("drawer_nav_docs"),
+        )
+        NavigationDrawerItem(
             label = { Text("Settings") },
             selected = activeSection == AppSection.SETTINGS,
             onClick = {

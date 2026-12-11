@@ -19,6 +19,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import uz.droidxscript.platform.InboundIntentPayload
+import uz.droidxscript.platform.SystemIntegrationHelper
 import uz.droidxscript.projects.ProjectFileArea
 import uz.droidxscript.ui.AppSection
 import uz.droidxscript.ui.MainScreen
@@ -97,17 +99,25 @@ class MainActivity : ComponentActivity() {
                     val headerReflectionMode by mainViewModel.activeHeaderReflectionMode.collectAsState()
                     val projectSnapshot by mainViewModel.activeProjectSnapshot.collectAsState()
                     val projectConsole by mainViewModel.activeProjectConsole.collectAsState()
+                    val projectDiagnostics by mainViewModel.activeProjectDiagnostics.collectAsState()
                     val replInput by mainViewModel.replInput.collectAsState()
                     val replSnapshot by mainViewModel.replSnapshot.collectAsState()
                     val replConsole by mainViewModel.replConsole.collectAsState()
                     val appSettings by mainViewModel.appSettings.collectAsState()
                     val sandboxCapabilities by mainViewModel.sandboxCapabilities.collectAsState()
                     val backgroundState by mainViewModel.backgroundState.collectAsState()
+                    val activeLocalServers by mainViewModel.activeLocalServers.collectAsState()
+                    val liveBgProjectName by mainViewModel.liveBgProjectName.collectAsState()
+                    val liveBgConsole by mainViewModel.liveBgConsole.collectAsState()
+                    val liveBgDiagnostics by mainViewModel.liveBgDiagnostics.collectAsState()
                     val scheduledJobs by mainViewModel.scheduledJobs.collectAsState()
                     val recentRunLogs by mainViewModel.recentRunLogs.collectAsState()
                     val selectedLogText by mainViewModel.selectedLogText.collectAsState()
                     val permissionItems by mainViewModel.permissionItems.collectAsState()
                     val isIgnoringBatteryOptimizations by mainViewModel.isIgnoringBatteryOptimizations.collectAsState()
+                    val inspectedClass by mainViewModel.inspectedClass.collectAsState()
+                    val inspectError by mainViewModel.inspectError.collectAsState()
+                    val isInspectingClass by mainViewModel.isInspectingClass.collectAsState()
                     val scriptUiDialog by app.uiCoordinator.activeDialog.collectAsState()
 
                     MainScreen(
@@ -120,17 +130,25 @@ class MainActivity : ComponentActivity() {
                         headerReflectionMode = headerReflectionMode,
                         projectSnapshot = projectSnapshot,
                         projectConsole = projectConsole,
+                        projectDiagnostics = projectDiagnostics,
                         replInput = replInput,
                         replSnapshot = replSnapshot,
                         replConsole = replConsole,
                         appSettings = appSettings,
                         sandboxCapabilities = sandboxCapabilities,
                         backgroundState = backgroundState,
+                        activeServers = activeLocalServers,
+                        liveBgProjectName = liveBgProjectName,
+                        liveBgConsole = liveBgConsole,
+                        liveBgDiagnostics = liveBgDiagnostics,
                         scheduledJobs = scheduledJobs,
                         recentRunLogs = recentRunLogs,
                         selectedLogText = selectedLogText,
                         permissionItems = permissionItems,
                         isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+                        inspectedClass = inspectedClass,
+                        inspectError = inspectError,
+                        isInspectingClass = isInspectingClass,
                         onSelectSection = mainViewModel::selectSection,
                         onSelectProjectTab = mainViewModel::selectProjectTab,
                         onSelectProject = mainViewModel::selectProject,
@@ -148,6 +166,7 @@ class MainActivity : ComponentActivity() {
                             exportProjectZipLauncher.launch("$name.droidx.zip")
                         },
                         onShareProjectClick = ::handleShareProject,
+                        onPinProjectShortcutClick = ::handlePinActiveProjectShortcut,
                         onOpenFile = mainViewModel::openProjectFile,
                         onNewFileClick = mainViewModel::openCreateFileDialog,
                         onDuplicateFileClick = mainViewModel::duplicateProjectFile,
@@ -170,7 +189,12 @@ class MainActivity : ComponentActivity() {
                         onStopBackgroundProjectClick = mainViewModel::stopBackgroundProject,
                         onStartBackgroundProjectClick = mainViewModel::startProjectInBackground,
                         onStopAllBackgroundClick = mainViewModel::stopAllBackgroundProjects,
+                        onStopLocalServerClick = mainViewModel::stopLocalServer,
+                        onOpenLiveBgConsole = mainViewModel::openLiveBgConsole,
+                        onCloseLiveBgConsole = mainViewModel::closeLiveBgConsole,
                         onSetProjectBackgroundConfig = mainViewModel::updateActiveProjectBackgroundConfig,
+                        onSetEnvVariable = mainViewModel::setEnvVariable,
+                        onRemoveEnvVariable = mainViewModel::removeEnvVariable,
                         onScheduleJob = mainViewModel::scheduleJobFromUi,
                         onCancelScheduledJob = mainViewModel::cancelScheduledJob,
                         onRefreshBackgroundClick = mainViewModel::refreshBackgroundData,
@@ -199,6 +223,9 @@ class MainActivity : ComponentActivity() {
                         onSetBackgroundHeapMb = mainViewModel::setBackgroundHeapMb,
                         onSetInteractiveHeapMb = mainViewModel::setInteractiveHeapMb,
                         onSetDefaultReflectionMode = mainViewModel::setDefaultReflectionMode,
+                        onSetQuickTileProject = mainViewModel::setQuickTileProject,
+                        onInspectAndroidClass = mainViewModel::inspectAndroidClass,
+                        onRunDocSnippetInRepl = mainViewModel::runDocSnippetInRepl,
                         onDismissDialog = mainViewModel::dismissDialog,
                         onConfirmCreateProject = mainViewModel::createProject,
                         onConfirmRenameProject = mainViewModel::renameActiveProject,
@@ -327,6 +354,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handlePinActiveProjectShortcut() {
+        val ws = mainViewModel.workspaceState.value
+        SystemIntegrationHelper.pinProjectShortcut(
+            context = this,
+            projectId = ws.activeProjectId,
+            projectName = ws.activeProjectName,
+            runInBackground = ws.activeKeepAlive,
+        ).onSuccess {
+            mainViewModel.setFeedbackMessage("Shortcut pin requested for '${ws.activeProjectName}'")
+        }.onFailure { err ->
+            mainViewModel.setFeedbackMessage("Pin shortcut failed: ${err.message}")
+        }
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         return contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
@@ -371,8 +412,50 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleNavigationIntent(intent: Intent?) {
-        if (intent?.getStringExtra(EXTRA_OPEN_SECTION) == SECTION_EXTRA_BACKGROUND) {
+        if (intent == null) return
+        if (intent.getStringExtra(EXTRA_OPEN_SECTION) == SECTION_EXTRA_BACKGROUND) {
             mainViewModel.selectSection(AppSection.BACKGROUND)
+        }
+        when (intent.action) {
+            SystemIntegrationHelper.ACTION_RUN_PROJECT -> {
+                val projectId = intent.getStringExtra(SystemIntegrationHelper.EXTRA_PROJECT_ID)
+                val runBg = intent.getBooleanExtra(SystemIntegrationHelper.EXTRA_RUN_IN_BACKGROUND, false)
+                if (!projectId.isNullOrBlank()) {
+                    mainViewModel.handleInboundShareIntent(
+                        InboundIntentPayload(
+                            action = intent.action ?: SystemIntegrationHelper.ACTION_RUN_PROJECT,
+                            projectId = projectId,
+                        )
+                    )
+                    mainViewModel.handleShortcutProjectLaunch(projectId, runInBackground = runBg)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                if (sharedText != null || subject != null) {
+                    mainViewModel.handleInboundShareIntent(
+                        InboundIntentPayload(
+                            action = Intent.ACTION_SEND,
+                            mimeType = intent.type,
+                            text = sharedText,
+                            subject = subject,
+                        )
+                    )
+                }
+            }
+            Intent.ACTION_PROCESS_TEXT -> {
+                val selectedText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+                if (!selectedText.isNullOrEmpty()) {
+                    mainViewModel.handleInboundShareIntent(
+                        InboundIntentPayload(
+                            action = Intent.ACTION_PROCESS_TEXT,
+                            mimeType = intent.type ?: "text/plain",
+                            text = selectedText,
+                        )
+                    )
+                }
+            }
         }
     }
 

@@ -218,6 +218,57 @@ class MethodResolver(
         return methodNames to fieldNames
     }
 
+    fun inspectClass(targetClass: Class<*>): ClassInspection {
+        accessController.checkLoadedClass(targetClass)
+
+        val constructors = targetClass.constructors
+            .filter { ctor -> runCatching { accessController.checkConstructor(targetClass, ctor) }.isSuccess }
+            .map { ctor ->
+                ConstructorSignatureInfo(
+                    parameterTypes = ctor.parameterTypes.map { it.typeName },
+                    isVarArgs = ctor.isVarArgs,
+                )
+            }
+            .sortedBy { it.parameterTypes.joinToString(",") }
+
+        val methods = collectPublicAccessibleMethods(targetClass)
+            .filter { method -> runCatching { accessController.checkMethod(targetClass, method) }.isSuccess }
+            .map { method ->
+                MethodSignatureInfo(
+                    name = method.name,
+                    parameterTypes = method.parameterTypes.map { it.typeName },
+                    returnType = method.returnType.typeName,
+                    isStatic = Modifier.isStatic(method.modifiers),
+                    isVarArgs = method.isVarArgs,
+                )
+            }
+            .sortedWith(compareBy<MethodSignatureInfo> { it.name }.thenBy { it.parameterTypes.size })
+            .take(MAX_INSPECT_MEMBERS)
+
+        val fields = collectPublicAccessibleFields(targetClass)
+            .filter { field -> runCatching { accessController.checkField(targetClass, field) }.isSuccess }
+            .map { field ->
+                FieldSignatureInfo(
+                    name = field.name,
+                    type = field.type.typeName,
+                    isStatic = Modifier.isStatic(field.modifiers),
+                    isFinal = Modifier.isFinal(field.modifiers),
+                )
+            }
+            .sortedBy { it.name }
+            .take(MAX_INSPECT_MEMBERS)
+
+        return ClassInspection(
+            handleId = null,
+            className = targetClass.name,
+            isInterface = targetClass.isInterface,
+            isEnum = targetClass.isEnum,
+            constructors = constructors,
+            methods = methods,
+            fields = fields,
+        )
+    }
+
     private fun <T> selectOverload(
         candidates: List<T>,
         decodedArgs: List<TypeConverter.DecodedArg>,
@@ -493,5 +544,6 @@ class MethodResolver(
 
     companion object {
         private const val VARARGS_PENALTY = 1000
+        private const val MAX_INSPECT_MEMBERS = 500
     }
 }

@@ -22,14 +22,27 @@ class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val hasBootProjects = runCatching {
-                    app.projectRepository.listProjects().any { it.autoStartOnBoot }
-                }.getOrDefault(false)
-                if (hasBootProjects) {
-                    runCatching {
+                val bootProjects = runCatching {
+                    app.projectRepository.listProjects().filter { it.autoStartOnBoot }
+                }.getOrDefault(emptyList())
+                if (bootProjects.isNotEmpty()) {
+                    val fgsResult = runCatching {
                         DroidXForegroundService.startForBoot(context.applicationContext)
-                    }.onFailure { err ->
-                        Log.w(TAG, "Unable to start foreground service after $action", err)
+                    }
+                    fgsResult.onFailure { err ->
+                        Log.w(TAG, "Unable to start foreground service after $action; falling back to JobScheduler", err)
+                        val limit = app.appSettingsStore.settings.value.maxConcurrentBackgroundIsolates
+                        for (proj in bootProjects.take(limit)) {
+                            runCatching {
+                                app.schedulerGateway.scheduleOnce(
+                                    projectId = proj.id,
+                                    jobId = "boot-${proj.id.take(24)}",
+                                    delaySeconds = 0L,
+                                    requiresNetwork = false,
+                                    requiresCharging = false,
+                                )
+                            }
+                        }
                     }
                 }
             } finally {

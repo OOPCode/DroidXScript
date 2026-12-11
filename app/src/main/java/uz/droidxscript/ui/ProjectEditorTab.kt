@@ -13,13 +13,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -137,25 +136,31 @@ fun ProjectEditorTab(
                 }
             }
         } else {
-            val isJs = workspaceState.activeFileArea == ProjectFileArea.SRC
+            val isJs = workspaceState.activeFileArea == ProjectFileArea.SRC &&
+                (workspaceState.activeFilePath.endsWith(".js", ignoreCase = true) ||
+                    workspaceState.activeFilePath.endsWith(".mjs", ignoreCase = true) ||
+                    workspaceState.activeFilePath.endsWith(".cjs", ignoreCase = true))
             val labelText = buildString {
                 append("${workspaceState.activeFileArea.dirName}/${workspaceState.activeFilePath}")
                 if (workspaceState.isDirty) append(" *")
-                if (!isJs) append(" (data file \u2014 Run launches ${workspaceState.activeEntryPoint})")
+                if (workspaceState.activeFileArea != ProjectFileArea.SRC) {
+                    append(" (data file \u2014 Run launches ${workspaceState.activeEntryPoint})")
+                }
             }
-            OutlinedTextField(
-                value = code,
-                onValueChange = onCodeChanged,
+            val errorLine = remember(latestConsoleEntry, workspaceState.activeFilePath) {
+                extractErrorLine(latestConsoleEntry, workspaceState.activeFilePath)
+            }
+            val fileKey = "${workspaceState.activeProjectId}:${workspaceState.activeFileArea.dirName}:${workspaceState.activeFilePath}"
+            CodeEditorView(
+                code = code,
+                fileKey = fileKey,
+                fileLabel = labelText,
+                isJavaScriptFile = isJs,
+                errorLine = errorLine,
+                onCodeChanged = onCodeChanged,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                label = { Text(labelText) },
-                placeholder = { Text("Enter JavaScript code...") },
-                textStyle = LocalTextStyle.current.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                ),
             )
         }
 

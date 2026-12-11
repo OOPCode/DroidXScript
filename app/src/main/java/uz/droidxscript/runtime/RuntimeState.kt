@@ -1,7 +1,5 @@
 package uz.droidxscript.runtime
 
-import uz.droidxscript.scripts.ScriptRepository
-
 /**
  * Lifecycle state of the JavaScript runtime.
  */
@@ -62,7 +60,30 @@ data class RuntimeSnapshot(
     val status: RuntimeStatus = RuntimeStatus.UNINITIALIZED,
     val capabilities: RuntimeCapabilities = RuntimeCapabilities(),
     val statusMessage: String = "Not initialized",
-    val activeScriptId: String = ScriptRepository.MAIN_SCRIPT_ID,
+    val activeScriptId: String = DEFAULT_SCRIPT_ID,
+) {
+    companion object {
+        const val DEFAULT_SCRIPT_ID = "main"
+    }
+}
+
+/**
+ * Runtime diagnostics snapshot for an active [IsolateSession].
+ */
+data class IsolateDiagnostics(
+    val sessionId: String?,
+    val ownerId: String,
+    val status: RuntimeStatus,
+    val heapLimitMb: Long,
+    val uptimeMs: Long,
+    val executionCount: Long,
+    val restartCount: Long,
+    val activeTimers: Int,
+    val activeHandles: Int,
+    val maxHandles: Int,
+    val activeCallbacks: Int,
+    val maxCallbacks: Int,
+    val accessMode: String,
 )
 
 /**

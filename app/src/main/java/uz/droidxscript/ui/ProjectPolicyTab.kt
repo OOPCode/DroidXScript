@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import uz.droidxscript.projects.BridgeCapability
+import uz.droidxscript.projects.EnvEntry
 import uz.droidxscript.projects.ProjectPolicy
 import uz.droidxscript.projects.StrictAllowlistCategory
 import uz.droidxscript.reflection.ReflectionAccessMode
@@ -50,9 +51,14 @@ fun ProjectPolicyTab(
     keepAlive: Boolean,
     autoStartOnBoot: Boolean,
     wakeLock: Boolean,
+    restartOnCrash: Boolean = false,
+    envEntries: List<EnvEntry> = emptyList(),
     onSetKeepAlive: (Boolean) -> Unit,
     onSetAutoStartOnBoot: (Boolean) -> Unit,
     onSetWakeLock: (Boolean) -> Unit,
+    onSetRestartOnCrash: (Boolean) -> Unit = {},
+    onSetEnvVariable: (key: String, value: String, isSecret: Boolean) -> Unit = { _, _, _ -> },
+    onRemoveEnvVariable: (key: String) -> Unit = {},
     onToggleReflectionMode: () -> Unit,
     onSetCapabilityEnabled: (BridgeCapability, Boolean) -> Unit,
     onAddAllowlistItem: (StrictAllowlistCategory, String) -> Unit,
@@ -62,6 +68,9 @@ fun ProjectPolicyTab(
 ) {
     var selectedCategory by remember { mutableStateOf(StrictAllowlistCategory.PACKAGES) }
     var newEntryText by remember { mutableStateOf("") }
+    var envKeyInput by remember { mutableStateOf("") }
+    var envValueInput by remember { mutableStateOf("") }
+    var revealedEnvKeys by remember { mutableStateOf(setOf<String>()) }
 
     Column(
         modifier = modifier
@@ -172,6 +181,129 @@ fun ProjectPolicyTab(
                     onCheckedChange = onSetWakeLock,
                     testTag = "policy_wakelock_switch",
                 )
+                HorizontalDivider(thickness = 0.5.dp)
+                PolicyOptionSwitchRow(
+                    title = "Auto-Restart on Crash (Watchdog)",
+                    subtitle = "Automatically recover Keep-Alive projects with backoff (5s -> 15s -> 60s, max 3)",
+                    checked = restartOnCrash,
+                    onCheckedChange = onSetRestartOnCrash,
+                    testTag = "policy_restart_crash_switch",
+                )
+            }
+        }
+
+        Text(
+            text = "Environment Variables & Secrets (droidx.env.*)",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = envKeyInput,
+                onValueChange = { envKeyInput = it },
+                singleLine = true,
+                label = { Text("KEY") },
+                placeholder = { Text("API_TOKEN") },
+                modifier = Modifier
+                    .weight(0.9f)
+                    .testTag("policy_env_key_input"),
+            )
+            OutlinedTextField(
+                value = envValueInput,
+                onValueChange = { envValueInput = it },
+                singleLine = true,
+                label = { Text("Value") },
+                modifier = Modifier
+                    .weight(1.1f)
+                    .testTag("policy_env_value_input"),
+            )
+            Button(
+                onClick = {
+                    val cleanKey = envKeyInput.trim()
+                    if (cleanKey.isNotEmpty()) {
+                        onSetEnvVariable(cleanKey, envValueInput, true)
+                        envKeyInput = ""
+                        envValueInput = ""
+                    }
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.testTag("policy_env_add_button"),
+            ) {
+                Text("Save")
+            }
+        }
+
+        Surface(
+            tonalElevation = 1.dp,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (envEntries.isEmpty()) {
+                    Text(
+                        text = "No env variables yet. Secrets are excluded from .droidx.zip exports by default.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(6.dp),
+                    )
+                } else {
+                    envEntries.forEach { entry ->
+                        val isRevealed = entry.key in revealedEnvKeys
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.key,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (isRevealed) entry.value else "\u2022".repeat(8),
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row {
+                                TextButton(
+                                    onClick = {
+                                        revealedEnvKeys = if (isRevealed) {
+                                            revealedEnvKeys - entry.key
+                                        } else {
+                                            revealedEnvKeys + entry.key
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(if (isRevealed) "Hide" else "Show")
+                                }
+                                TextButton(
+                                    onClick = { onRemoveEnvVariable(entry.key) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Remove")
+                                }
+                            }
+                        }
+                        HorizontalDivider(thickness = 0.5.dp)
+                    }
+                }
             }
         }
 

@@ -21,6 +21,7 @@ class ScriptExecutor {
     suspend fun execute(
         isolate: JavaScriptIsolate,
         code: String,
+        filename: String? = null,
     ): ExecutionResult {
         if (code.isBlank()) {
             return ExecutionResult.Success(
@@ -44,13 +45,18 @@ class ScriptExecutor {
                 )
             }
 
+            val sourceUrlComment = filename?.trim()
+                ?.takeIf { it.isNotEmpty() && '\n' !in it && '\r' !in it }
+                ?.let { "\n//# sourceURL=$it" }
+                ?: ""
+
             val (scriptToRun, expectsEnvelope) = when (plan.mode) {
-                "expression" -> "__droidx.adaptResult((\n${plan.expr}\n))" to true
-                "split" -> "${plan.prefix}\n__droidx.adaptResult((\n${plan.expr}\n))" to true
-                "async_expression" -> "__droidx.adaptResult((async () => (\n${plan.expr}\n))())" to true
-                "async_split" -> "__droidx.adaptResult((async () => {\n${plan.prefix}\nreturn (\n${plan.expr}\n);\n})())" to true
-                "async_raw" -> "__droidx.adaptResult((async () => {\n${code}\n})())" to true
-                else -> code to false
+                "expression" -> "__droidx.adaptResult((${plan.expr}\n))$sourceUrlComment" to true
+                "split" -> "${plan.prefix}\n__droidx.adaptResult((${plan.expr}\n))$sourceUrlComment" to true
+                "async_expression" -> "__droidx.adaptResult((async () => (${plan.expr}\n))())$sourceUrlComment" to true
+                "async_split" -> "__droidx.adaptResult((async () => {${plan.prefix}\nreturn (${plan.expr}\n);\n})())$sourceUrlComment" to true
+                "async_raw" -> "__droidx.adaptResult((async () => {${code}\n})())$sourceUrlComment" to true
+                else -> "$code$sourceUrlComment" to false
             }
 
             val rawOutput = isolate.evaluateJavaScriptAsync(scriptToRun).await()

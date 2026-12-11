@@ -1,12 +1,13 @@
 package uz.droidxscript.bridge
 
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -15,6 +16,8 @@ import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -29,13 +32,62 @@ class HttpBridgeModule(
     val maxResponseBytes: Int = DEFAULT_MAX_BODY_BYTES,
 ) : BridgeModule {
 
+    private data class InFlightRequest(
+        val sessionId: String,
+        val cancelled: AtomicBoolean,
+        val connectionRef: AtomicReference<HttpURLConnection?>,
+    )
+
     private val ioScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val inFlightRequests = ConcurrentHashMap<String, InFlightRequest>()
 
     override val namespace: String = "http"
 
     override fun handlers(): Map<String, BridgeMethodHandler> = mapOf(
         "http.request" to ::handleRequest,
+        "http.abort" to ::handleAbort,
     )
+
+    private fun inFlightKey(sessionId: String, requestId: String): String = "$sessionId::$requestId"
+
+    fun releaseSession(sessionId: String) {
+        val toAbort = inFlightRequests.entries.filter { it.value.sessionId == sessionId }
+        for ((key, entry) in toAbort) {
+            if (inFlightRequests.remove(key, entry)) {
+                entry.cancelled.set(true)
+                ioScope.launch {
+                    runCatching { entry.connectionRef.get()?.disconnect() }
+                }
+            }
+        }
+    }
+
+    fun shutdown() {
+        val all = inFlightRequests.entries.toList()
+        for ((key, entry) in all) {
+            if (inFlightRequests.remove(key, entry)) {
+                entry.cancelled.set(true)
+                runCatching { entry.connectionRef.get()?.disconnect() }
+            }
+        }
+        ioScope.cancel()
+    }
+
+    private suspend fun handleAbort(context: BridgeContext, args: JSONObject): JSONObject {
+        val requestId = (args.opt("requestId") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument 'requestId' must be a non-empty string")
+        val key = inFlightKey(context.sessionId, requestId)
+        val entry = inFlightRequests[key]
+        if (entry == null || entry.sessionId != context.sessionId) {
+            return JSONObject().put("aborted", false)
+        }
+        entry.cancelled.set(true)
+        inFlightRequests.remove(key, entry)
+        ioScope.launch {
+            runCatching { entry.connectionRef.get()?.disconnect() }
+        }
+        return JSONObject().put("aborted", true)
+    }
 
     private suspend fun handleRequest(context: BridgeContext, args: JSONObject): JSONObject {
         val urlString = (args.opt("url") as? String)?.trim()
@@ -73,14 +125,16 @@ class HttpBridgeModule(
             throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Unsupported responseType: $responseType")
         }
 
-        val headers = parseHeaders(args)
-        val requestBytes = parseRequestBody(args)
+        val headers = parseHeaders(args).toMutableMap()
+        val requestBytes = parseRequestBody(args, headers)
         if (requestBytes != null && (method == "GET" || method == "HEAD")) {
             throw BridgeException(
                 BridgeErrorCode.INVALID_ARGS,
                 "HTTP $method requests cannot include a request body",
             )
         }
+
+        val requestId = (args.opt("requestId") as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
         return suspendCancellableCoroutine { cont ->
             if (context.isCancelled()) {
@@ -90,9 +144,18 @@ class HttpBridgeModule(
 
             val cancelled = AtomicBoolean(false)
             val activeConnection = AtomicReference<HttpURLConnection?>(null)
+            val trackingKey = requestId?.let { inFlightKey(context.sessionId, it) }
+            val trackedEntry = trackingKey?.let { key ->
+                InFlightRequest(context.sessionId, cancelled, activeConnection).also {
+                    inFlightRequests[key] = it
+                }
+            }
 
             cont.invokeOnCancellation {
                 cancelled.set(true)
+                if (trackingKey != null && trackedEntry != null) {
+                    inFlightRequests.remove(trackingKey, trackedEntry)
+                }
                 // Disconnect asynchronously because HttpURLConnection.disconnect() is synchronized
                 // and would block the cancelling thread if getResponseCode() holds the monitor.
                 ioScope.launch {
@@ -232,7 +295,7 @@ class HttpBridgeModule(
                         }
                         return@launch
                     }
-                } catch (ce: CancellationException) {
+                } catch (ce: kotlinx.coroutines.CancellationException) {
                     if (cont.isActive) {
                         cont.resumeWithException(ce)
                     }
@@ -269,6 +332,9 @@ class HttpBridgeModule(
                         cont.resumeWithException(t)
                     }
                 } finally {
+                    if (trackingKey != null && trackedEntry != null) {
+                        inFlightRequests.remove(trackingKey, trackedEntry)
+                    }
                     activeConnection.compareAndSet(connection, null)
                     runCatching { connection?.disconnect() }
                 }
@@ -343,7 +409,12 @@ class HttpBridgeModule(
         return map
     }
 
-    private fun parseRequestBody(args: JSONObject): ByteArray? {
+    private fun parseRequestBody(args: JSONObject, headers: MutableMap<String, String>): ByteArray? {
+        if (args.has("multipart") && args.get("multipart") != JSONObject.NULL) {
+            val parts = args.get("multipart") as? JSONArray
+                ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument 'multipart' must be an array")
+            return buildMultipartBody(parts, headers)
+        }
         if (args.has("bodyBase64") && args.get("bodyBase64") != JSONObject.NULL) {
             val b64 = args.get("bodyBase64") as? String
                 ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Argument 'bodyBase64' must be a string")
@@ -373,6 +444,73 @@ class HttpBridgeModule(
             return bytes
         }
         return null
+    }
+
+    private fun buildMultipartBody(parts: JSONArray, headers: MutableMap<String, String>): ByteArray {
+        val boundary = "----DroidXBoundary${UUID.randomUUID().toString().replace("-", "")}"
+        val out = ByteArrayOutputStream()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i)
+                ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Multipart item at index $i must be an object")
+            val name = (part.opt("name") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Multipart part at index $i missing 'name'")
+            if ('"' in name || '\r' in name || '\n' in name) {
+                throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Invalid multipart field name")
+            }
+            val filename = (part.opt("filename") as? String)?.replace("\"", "_")?.replace("\r", "")?.replace("\n", "")
+            val contentType = (part.opt("contentType") as? String)?.replace("\r", "")?.replace("\n", "")
+            val payloadBytes = when {
+                part.has("base64") && part.get("base64") != JSONObject.NULL -> {
+                    val b64 = part.get("base64") as? String
+                        ?: throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Multipart 'base64' must be a string")
+                    try {
+                        Base64.getDecoder().decode(b64)
+                    } catch (e: IllegalArgumentException) {
+                        throw BridgeException(BridgeErrorCode.INVALID_ARGS, "Invalid multipart base64: ${e.message}", e)
+                    }
+                }
+                part.has("value") && part.get("value") != JSONObject.NULL -> {
+                    part.get("value").toString().toByteArray(Charsets.UTF_8)
+                }
+                else -> ByteArray(0)
+            }
+
+            val headerPart = buildString {
+                append("--").append(boundary).append("\r\n")
+                append("Content-Disposition: form-data; name=\"").append(name).append("\"")
+                if (!filename.isNullOrBlank()) {
+                    append("; filename=\"").append(filename).append("\"")
+                }
+                append("\r\n")
+                if (!contentType.isNullOrBlank()) {
+                    append("Content-Type: ").append(contentType).append("\r\n")
+                } else if (!filename.isNullOrBlank()) {
+                    append("Content-Type: application/octet-stream\r\n")
+                }
+                append("\r\n")
+            }
+            out.write(headerPart.toByteArray(Charsets.UTF_8))
+            out.write(payloadBytes)
+            out.write("\r\n".toByteArray(Charsets.UTF_8))
+            if (out.size() > maxRequestBytes) {
+                throw BridgeException(
+                    BridgeErrorCode.QUOTA_EXCEEDED,
+                    "Multipart request body exceeds limit ($maxRequestBytes bytes)",
+                )
+            }
+        }
+        out.write("--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+        val finalBytes = out.toByteArray()
+        if (finalBytes.size > maxRequestBytes) {
+            throw BridgeException(
+                BridgeErrorCode.QUOTA_EXCEEDED,
+                "Multipart request body (${finalBytes.size} bytes) exceeds limit ($maxRequestBytes bytes)",
+            )
+        }
+        val staleKeys = headers.keys.filter { it.equals("content-type", ignoreCase = true) }
+        for (k in staleKeys) headers.remove(k)
+        headers["Content-Type"] = "multipart/form-data; boundary=$boundary"
+        return finalBytes
     }
 
     private fun resolveAndValidateRedirectUri(

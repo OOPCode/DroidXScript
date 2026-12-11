@@ -53,7 +53,10 @@ class IsolateSession(
     private val moduleSnapshotProvider: suspend () -> Map<String, String>,
     private val maxHeapBytesProvider: () -> Long = { DEFAULT_MAX_HEAP_BYTES },
     private val sessionPrefix: String = "",
+    private val useSessionReflectionPolicy: Boolean = true,
     private val onConsoleLine: ((ConsoleLevel, String) -> Unit)? = null,
+    private val onConsoleCleared: (() -> Unit)? = null,
+    private val onSnapshotChanged: ((RuntimeSnapshot) -> Unit)? = null,
     private val onExternalTermination: ((reason: String) -> Unit)? = null,
     private val onSessionClosedExtra: ((sessionId: String) -> Unit)? = null,
 ) {
@@ -65,6 +68,9 @@ class IsolateSession(
     private val activeExecutionGen = AtomicLong(0L)
     private val isolateGeneration = AtomicLong(0L)
     private val consoleEntryId = AtomicLong(0L)
+    private val startedAtMs = AtomicLong(0L)
+    private val executionCount = AtomicLong(0L)
+    private val restartCount = AtomicLong(0L)
 
     @Volatile
     private var activeSandbox: JavaScriptSandbox? = null
@@ -80,6 +86,12 @@ class IsolateSession(
 
     @Volatile
     private var lastSyncedModules: Map<String, String>? = null
+
+    @Volatile
+    private var lastSyncedModulesEnabled: Boolean? = null
+
+    @Volatile
+    private var lastSyncedCurrentFile: String? = null
 
     @Volatile
     private var closedByCaller: Boolean = false
@@ -106,6 +118,7 @@ class IsolateSession(
     suspend fun execute(
         code: String,
         echoInput: Boolean = false,
+        filename: String? = null,
     ): ExecutionResult {
         if (echoInput && code.isNotBlank()) {
             appendConsole(ConsoleLevel.SYSTEM, "> ${code.trimEnd()}")
@@ -150,9 +163,11 @@ class IsolateSession(
                 )
             }
 
+            executionCount.incrementAndGet()
             val result = try {
                 syncWorkspaceModulesIfNeeded(isolateToRun)
-                scriptExecutor.execute(isolate = isolateToRun, code = code)
+                syncCurrentFileIfNeeded(isolateToRun, filename)
+                scriptExecutor.execute(isolate = isolateToRun, code = code, filename = filename)
             } finally {
                 activeExecutionGen.compareAndSet(executionGeneration, 0L)
             }
@@ -256,6 +271,39 @@ class IsolateSession(
 
     fun currentSessionId(): String? = activeSessionId
 
+    fun getDiagnostics(): IsolateDiagnostics {
+        val sid = activeSessionId
+        val snap = _snapshot.value
+        val started = startedAtMs.get()
+        val uptime = if (started > 0L && (snap.status == RuntimeStatus.READY || snap.status == RuntimeStatus.EXECUTING)) {
+            (System.currentTimeMillis() - started).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val timers = if (sid != null) timerManager.activeTimerCount(sid) else 0
+        val refStats = if (sid != null) {
+            reflectionRuntime.getSessionStats(sid)
+        } else {
+            null
+        }
+        val effectiveMode = refStats?.accessMode ?: policyProvider().reflectionMode
+        return IsolateDiagnostics(
+            sessionId = sid,
+            ownerId = ownerId,
+            status = snap.status,
+            heapLimitMb = (maxHeapBytesProvider().coerceAtLeast(MIN_HEAP_BYTES)) / (1024L * 1024L),
+            uptimeMs = uptime,
+            executionCount = executionCount.get(),
+            restartCount = restartCount.get(),
+            activeTimers = timers,
+            activeHandles = refStats?.activeHandles ?: 0,
+            maxHandles = refStats?.maxHandles ?: reflectionRuntime.objectManager.maxHandlesPerSession,
+            activeCallbacks = refStats?.activeCallbacks ?: 0,
+            maxCallbacks = refStats?.maxCallbacks ?: reflectionRuntime.asyncCallbackHandler.maxCallbacksPerSession,
+            accessMode = effectiveMode.name,
+        )
+    }
+
     fun postBridgeEvent(event: String, payload: JSONObject): Boolean {
         val bridge = activeBridge ?: return false
         bridge.postEvent(event, payload)
@@ -264,6 +312,7 @@ class IsolateSession(
 
     fun clearConsole() {
         _consoleEntries.value = emptyList()
+        onConsoleCleared?.invoke()
     }
 
     fun appendConsole(level: ConsoleLevel, message: String) {
@@ -318,9 +367,14 @@ class IsolateSession(
             caps.compatibilityWarnings().forEach { warning ->
                 appendConsole(ConsoleLevel.WARN, warning)
             }
+            val effectiveMode = if (useSessionReflectionPolicy) {
+                policyProvider().reflectionMode.name
+            } else {
+                reflectionRuntime.accessMode.name
+            }
             appendConsole(
                 ConsoleLevel.SYSTEM,
-                "Session ready (${labelProvider()}, mode=${policyProvider().reflectionMode.name})",
+                "Session ready (${labelProvider()}, mode=$effectiveMode)",
             )
             updateSnapshot(
                 status = RuntimeStatus.READY,
@@ -352,12 +406,18 @@ class IsolateSession(
         closeIsolateAndBridgeInternal()
         activeSandbox = connectedSandbox
         val gen = isolateGeneration.incrementAndGet()
+        if (gen > 1L) {
+            restartCount.incrementAndGet()
+        }
+        startedAtMs.set(System.currentTimeMillis())
         val sessionId = if (sessionPrefix.isBlank()) "$ownerId#$gen" else "$sessionPrefix:$ownerId#$gen"
         activeSessionId = sessionId
         lastSyncedModules = null
+        lastSyncedModulesEnabled = null
+        lastSyncedCurrentFile = null
 
-        val currentPolicy = policyProvider()
-        reflectionRuntime.beginSession(sessionId, currentPolicy.toReflectionPolicy())
+        val sessionPolicy = if (useSessionReflectionPolicy) policyProvider().toReflectionPolicy() else null
+        reflectionRuntime.beginSession(sessionId, sessionPolicy)
 
         val params = IsolateStartupParameters()
         if (caps.isolateMaxHeapSize) {
@@ -398,7 +458,11 @@ class IsolateSession(
                     onSessionClosedExtra?.invoke(closedSessionId)
                 },
                 capabilityChecker = { namespace ->
-                    policyProvider().isNamespaceAllowed(namespace)
+                    if (useSessionReflectionPolicy) {
+                        policyProvider().isNamespaceAllowed(namespace)
+                    } else {
+                        true
+                    }
                 },
             )
             try {
@@ -443,7 +507,34 @@ class IsolateSession(
         }
     }
 
+    private suspend fun syncCurrentFileIfNeeded(isolate: JavaScriptIsolate, filename: String?) {
+        val target = filename?.trim().orEmpty()
+        if (lastSyncedCurrentFile == target) return
+        runCatching {
+            isolate.evaluateJavaScriptAsync("__droidx.setCurrentFile(${JSONObject.quote(target)})").await()
+            lastSyncedCurrentFile = target
+        }.onFailure { ce ->
+            if (ce is CancellationException) throw ce
+            Log.w(TAG, "Failed setting current file '$target' in session '$ownerId'", ce)
+        }
+    }
+
     private suspend fun syncWorkspaceModulesIfNeeded(isolate: JavaScriptIsolate) {
+        val modulesAllowed = !useSessionReflectionPolicy || policyProvider().isNamespaceAllowed("modules")
+        if (lastSyncedModulesEnabled != modulesAllowed) {
+            runCatching {
+                isolate.evaluateJavaScriptAsync("__droidx.setModulesEnabled($modulesAllowed)").await()
+                lastSyncedModulesEnabled = modulesAllowed
+            }.onFailure { ce ->
+                if (ce is CancellationException) throw ce
+                Log.w(TAG, "Failed updating modulesEnabled=$modulesAllowed in session '$ownerId'", ce)
+            }
+        }
+        if (!modulesAllowed) {
+            lastSyncedModules = emptyMap()
+            return
+        }
+
         val allSources = runCatching { moduleSnapshotProvider() }
             .getOrElse { err ->
                 Log.w(TAG, "Failed loading module snapshot for '$ownerId'", err)
@@ -451,11 +542,19 @@ class IsolateSession(
             }
 
         val bounded = LinkedHashMap<String, String>(allSources.size)
+        val skippedOversized = ArrayList<String>()
+        val skippedQuota = ArrayList<String>()
         var totalBytes = 0
         for ((name, source) in allSources) {
             val sizeBytes = source.toByteArray(Charsets.UTF_8).size
-            if (sizeBytes > ModuleBridgeModule.DEFAULT_MAX_MODULE_BYTES) continue
-            if (totalBytes + sizeBytes > MAX_PRELOAD_MODULES_TOTAL_BYTES) break
+            if (sizeBytes > ModuleBridgeModule.DEFAULT_MAX_MODULE_BYTES) {
+                skippedOversized.add(name)
+                continue
+            }
+            if (totalBytes + sizeBytes > MAX_PRELOAD_MODULES_TOTAL_BYTES) {
+                skippedQuota.add(name)
+                continue
+            }
             bounded[name] = source
             totalBytes += sizeBytes
         }
@@ -469,6 +568,18 @@ class IsolateSession(
         runCatching {
             isolate.evaluateJavaScriptAsync("__droidx.syncModules($payload)").await()
             lastSyncedModules = bounded
+            if (skippedOversized.isNotEmpty()) {
+                appendConsole(
+                    ConsoleLevel.WARN,
+                    "Module(s) exceed 512 KiB preload limit and were skipped for sync require(): ${skippedOversized.joinToString(", ")}.",
+                )
+            }
+            if (skippedQuota.isNotEmpty()) {
+                appendConsole(
+                    ConsoleLevel.WARN,
+                    "Total module preload budget (4 MB) exceeded; skipped ${skippedQuota.size} file(s) (${skippedQuota.take(3).joinToString(", ")}). Use await droidx.require(...) to load on demand.",
+                )
+            }
         }.onFailure { ce ->
             if (ce is CancellationException) throw ce
             Log.w(TAG, "Failed syncing modules into session '$ownerId'", ce)
@@ -533,19 +644,21 @@ class IsolateSession(
         capabilities: RuntimeCapabilities = _snapshot.value.capabilities,
         statusMessage: String,
     ) {
-        _snapshot.value = RuntimeSnapshot(
+        val next = RuntimeSnapshot(
             status = status,
             capabilities = capabilities,
             statusMessage = statusMessage,
             activeScriptId = ownerId,
         )
+        _snapshot.value = next
+        onSnapshotChanged?.invoke(next)
     }
 
     private fun readyMessageFor(caps: RuntimeCapabilities): String {
         return if (caps.bridgeAvailable) "Ready" else "Ready (limited compatibility mode)"
     }
 
-    private fun isBoundToLiveSandbox(): Boolean {
+    internal fun isBoundToLiveSandbox(): Boolean {
         val sb = activeSandbox
         return activeIsolate != null && sb != null && sb === sandboxProvider.currentSandbox()
     }
@@ -585,6 +698,6 @@ class IsolateSession(
         private const val DEFAULT_MAX_HEAP_BYTES = 64L * 1024 * 1024
         private const val DEFAULT_MAX_EVALUATION_RETURN_BYTES = 4 * 1024 * 1024
         private const val MAX_CONSOLE_ENTRIES = 500
-        private const val MAX_PRELOAD_MODULES_TOTAL_BYTES = 1_500_000
+        private const val MAX_PRELOAD_MODULES_TOTAL_BYTES = 4_000_000
     }
 }

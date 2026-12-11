@@ -456,4 +456,34 @@ class ReflectionBridgeModuleTest {
         runnable.run()
         assertEquals(1, postedEvents.size)
     }
+
+    @Test
+    fun strictMode_blocksCallbackAdaptersUnlessAllowlisted() = runTest {
+        val runtime = newRuntime(policy = ReflectionPolicy.strict())
+        val dispatcher = BridgeDispatcher(listOf(ReflectionBridgeModule(runtime)))
+        val ctx = BridgeContext("s", "sess-cb-strict")
+
+        for (method in listOf(
+            "android.createBroadcastReceiver",
+            "android.createNetworkCallback",
+            "android.createContentObserver",
+        )) {
+            val resp = JSONObject(dispatcher.dispatch(InboundBridgeMessage.Request("1", method, JSONObject()), ctx))
+            assertFalse("Expected $method to be blocked in STRICT mode", resp.getBoolean("success"))
+            assertEquals(BridgeErrorCode.ACCESS_DENIED.name, resp.getJSONObject("error").getString("code"))
+        }
+
+        // Allowlisting BroadcastReceiver permits creation
+        runtime.updateSessionPolicy(
+            "sess-cb-strict",
+            ReflectionPolicy.strict().copy(
+                allowedListenerInterfaces = ReflectionPolicy.DEFAULT_ALLOWED_LISTENER_INTERFACES +
+                    "android.content.BroadcastReceiver",
+            ),
+        )
+        val allowedResp = JSONObject(
+            dispatcher.dispatch(InboundBridgeMessage.Request("2", "android.createBroadcastReceiver", JSONObject()), ctx)
+        )
+        assertTrue("Expected allowlisted BroadcastReceiver to succeed: $allowedResp", allowedResp.getBoolean("success"))
+    }
 }

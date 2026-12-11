@@ -125,20 +125,29 @@ class ProjectRepositoryTest {
         repo.deleteProject(proj.id)
         assertEquals(1, repo.listProjects().size)
 
-        // Background config persistence
+        // Background config persistence including restartOnCrash
         val bgUpdated = repo.updateBackgroundConfig(
             projectId = ProjectRepository.DEFAULT_PROJECT_ID,
             keepAlive = true,
             autoStartOnBoot = true,
             wakeLock = true,
+            restartOnCrash = true,
         )
         assertTrue(bgUpdated.keepAlive)
         assertTrue(bgUpdated.autoStartOnBoot)
         assertTrue(bgUpdated.wakeLock)
+        assertTrue(bgUpdated.restartOnCrash)
         val reloaded = repo.getProject(ProjectRepository.DEFAULT_PROJECT_ID)
-        assertTrue(reloaded.keepAlive && reloaded.autoStartOnBoot && reloaded.wakeLock)
+        assertTrue(reloaded.keepAlive && reloaded.autoStartOnBoot && reloaded.wakeLock && reloaded.restartOnCrash)
 
-        // Policy v1 -> v2 upgrade enables newly introduced capabilities automatically
+        // Starter template creation applies code and flags
+        val tplProj = repo.createProject("SrvTpl", template = ProjectTemplates.LOCAL_HTTP_SERVER)
+        assertTrue(tplProj.keepAlive)
+        assertTrue(tplProj.restartOnCrash)
+        assertTrue(repo.readFileText(tplProj.id, ProjectFileArea.SRC, tplProj.entryPoint).contains("droidx.server.create()"))
+        repo.deleteProject(tplProj.id)
+
+        // Policy v1/v2 -> v3 upgrade enables newly introduced capabilities automatically
         val v1Json = JSONObject()
             .put("version", 1)
             .put("reflectionMode", ReflectionAccessMode.STRICT.name)
@@ -148,6 +157,10 @@ class ProjectRepositoryTest {
         assertTrue(upgraded.isNamespaceAllowed("notifications"))
         assertTrue(upgraded.isNamespaceAllowed("lifecycle"))
         assertTrue(upgraded.isNamespaceAllowed("scheduler"))
+        assertTrue(upgraded.isNamespaceAllowed("env"))
+        assertTrue(upgraded.isNamespaceAllowed("server"))
+        assertTrue(upgraded.isNamespaceAllowed("intents"))
+        assertTrue(upgraded.isNamespaceAllowed("events"))
         assertFalse(upgraded.isNamespaceAllowed("http"))
     }
 }

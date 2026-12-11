@@ -156,4 +156,39 @@ class TimerBridgeModuleTest {
             timerManager.shutdown()
         }
     }
+
+    @Test
+    fun timers_allowDelaysOverFiveMinutesWhileSleepRemainsCapped() = runTest {
+        val timerManager = TimerManager()
+        try {
+            val module = TimerBridgeModule(timerManager)
+            val dispatcher = BridgeDispatcher(listOf(module))
+            val ctx = BridgeContext("p1", "sess-long-timer")
+
+            val longTimeout = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request(
+                        "1",
+                        "time.setTimeout",
+                        JSONObject().put("timerId", "t-long").put("delayMs", 600_000L),
+                    ),
+                    ctx,
+                )
+            )
+            assertTrue("Expected 10-minute setTimeout to succeed: $longTimeout", longTimeout.getBoolean("success"))
+
+            val longSleep = JSONObject(
+                dispatcher.dispatch(
+                    InboundBridgeMessage.Request("2", "time.sleep", JSONObject().put("ms", 600_000L)),
+                    ctx,
+                )
+            )
+            assertFalse(longSleep.getBoolean("success"))
+            assertEquals(BridgeErrorCode.INVALID_ARGS.name, longSleep.getJSONObject("error").getString("code"))
+
+            timerManager.releaseSession("sess-long-timer")
+        } finally {
+            timerManager.shutdown()
+        }
+    }
 }

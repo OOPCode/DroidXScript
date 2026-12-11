@@ -91,7 +91,7 @@ fun PermissionsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
                             text = "Background Survival & Battery",
                             style = MaterialTheme.typography.titleMedium,
@@ -119,6 +119,8 @@ fun PermissionsScreen(
                             text = if (isIgnoringBatteryOptimizations) "EXEMPT" else "OPTIMIZED",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
@@ -213,6 +215,7 @@ fun PermissionsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -220,6 +223,7 @@ fun PermissionsScreen(
                                     text = def.title,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 Surface(
                                     color = if (item.granted) {
@@ -232,6 +236,8 @@ fun PermissionsScreen(
                                     Text(
                                         text = if (item.granted) "GRANTED" else "DENIED",
                                         style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        softWrap = false,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     )
                                 }
@@ -255,7 +261,7 @@ fun PermissionsScreen(
                                     onClick = { onRequestRuntimePermission(def.permission) },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
-                                    Text("Request")
+                                    Text("Request", maxLines = 1, softWrap = false)
                                 }
                                 PermissionCategory.SPECIAL -> OutlinedButton(
                                     onClick = {
@@ -264,7 +270,7 @@ fun PermissionsScreen(
                                     },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
-                                    Text("Settings")
+                                    Text("Settings", maxLines = 1, softWrap = false)
                                 }
                                 PermissionCategory.NORMAL -> Unit
                             }

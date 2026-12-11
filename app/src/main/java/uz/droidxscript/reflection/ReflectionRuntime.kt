@@ -48,6 +48,7 @@ class ReflectionRuntime(
         methodResolver = methodResolver,
         objectManager = objectManager,
         typeConverter = typeConverter,
+        asyncCallbackHandler = asyncCallbackHandler,
     )
 
     private val safeContextWrapper: Context? by lazy {
@@ -69,6 +70,17 @@ class ReflectionRuntime(
 
     fun getSessionAccessMode(sessionId: String): ReflectionAccessMode {
         return accessController.policyForSession(sessionId).mode
+    }
+
+    fun getSessionStats(sessionId: String): ReflectionSessionStats {
+        return ReflectionSessionStats(
+            sessionId = sessionId,
+            accessMode = getSessionAccessMode(sessionId),
+            activeHandles = objectManager.activeHandleCount(sessionId),
+            maxHandles = objectManager.maxHandlesPerSession,
+            activeCallbacks = asyncCallbackHandler.activeCallbackCount(sessionId),
+            maxCallbacks = asyncCallbackHandler.maxCallbacksPerSession,
+        )
     }
 
     fun releaseSession(sessionId: String) {
@@ -124,6 +136,7 @@ class ReflectionRuntime(
                 ReflectionErrorCode.INVOCATION_ERROR,
                 "No active foreground Activity is currently available",
             )
+            accessController.checkLoadedClass(activity.javaClass)
             accessController.checkReturnInstance(activity)
             objectManager.register(requestContext.sessionId, activity, ownedCloseable = false)
         }
@@ -355,6 +368,21 @@ class ReflectionRuntime(
         }
     }
 
+    suspend fun inspectClass(requestContext: ReflectionRequestContext, className: String): ClassInspection {
+        return dispatchWithSession(requestContext, mainThread = false) {
+            val clazz = classResolver.resolve(className)
+            methodResolver.inspectClass(clazz)
+        }
+    }
+
+    suspend fun inspectHandle(requestContext: ReflectionRequestContext, handleId: String): ClassInspection {
+        objectManager.requireHandle(requestContext.sessionId, handleId)
+        return dispatchWithSession(requestContext, mainThread = false) {
+            val instance = objectManager.requireHandle(requestContext.sessionId, handleId)
+            methodResolver.inspectClass(instance.javaClass).copy(handleId = handleId)
+        }
+    }
+
     fun createCallbackProxy(
         requestContext: ReflectionRequestContext,
         interfaceClassName: String,
@@ -376,11 +404,16 @@ class ReflectionRuntime(
         eventSink: CallbackEventSink,
     ): CallbackHandleDescriptor {
         return accessController.withSession(requestContext.sessionId) {
+            accessController.checkCallbackAdapterClass("android.content.BroadcastReceiver")
+            val isStrict = accessController.policyForSession(requestContext.sessionId).mode == ReflectionAccessMode.STRICT
             AndroidCallbackAdapters.createBroadcastReceiver(
                 sessionId = requestContext.sessionId,
                 asyncCallbackHandler = asyncCallbackHandler,
                 eventSink = eventSink,
                 isCancelled = requestContext.isCancelled,
+                contextSanitizer = { rawCtx ->
+                    if (isStrict) safeContextWrapper else rawCtx?.applicationContext ?: safeContextWrapper
+                },
             )
         }
     }
@@ -390,7 +423,23 @@ class ReflectionRuntime(
         eventSink: CallbackEventSink,
     ): CallbackHandleDescriptor {
         return accessController.withSession(requestContext.sessionId) {
+            accessController.checkCallbackAdapterClass("android.net.ConnectivityManager\$NetworkCallback")
             AndroidCallbackAdapters.createNetworkCallback(
+                sessionId = requestContext.sessionId,
+                asyncCallbackHandler = asyncCallbackHandler,
+                eventSink = eventSink,
+                isCancelled = requestContext.isCancelled,
+            )
+        }
+    }
+
+    fun createContentObserver(
+        requestContext: ReflectionRequestContext,
+        eventSink: CallbackEventSink,
+    ): CallbackHandleDescriptor {
+        return accessController.withSession(requestContext.sessionId) {
+            accessController.checkCallbackAdapterClass("android.database.ContentObserver")
+            AndroidCallbackAdapters.createContentObserver(
                 sessionId = requestContext.sessionId,
                 asyncCallbackHandler = asyncCallbackHandler,
                 eventSink = eventSink,

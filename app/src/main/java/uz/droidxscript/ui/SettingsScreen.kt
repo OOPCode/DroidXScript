@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import uz.droidxscript.projects.ProjectMetadata
 import uz.droidxscript.reflection.ReflectionAccessMode
 import uz.droidxscript.runtime.RuntimeCapabilities
 import uz.droidxscript.settings.AppSettings
@@ -34,10 +35,12 @@ import uz.droidxscript.settings.AppSettings
 fun SettingsScreen(
     settings: AppSettings,
     capabilities: RuntimeCapabilities,
+    projects: List<ProjectMetadata> = emptyList(),
     onSetMaxBackgroundIsolates: (Int) -> Unit,
     onSetBackgroundHeapMb: (Int) -> Unit,
     onSetInteractiveHeapMb: (Int) -> Unit,
     onSetDefaultReflectionMode: (ReflectionAccessMode) -> Unit,
+    onSetQuickTileProject: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -173,6 +176,35 @@ fun SettingsScreen(
                                     )
                                 },
                             )
+                        }
+                    }
+                }
+
+                if (projects.isNotEmpty()) {
+                    HorizontalDivider(thickness = 0.5.dp)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Quick Settings Tile Target Project",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Project toggled by the Android Quick Settings notification shade tile",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            projects.forEach { project ->
+                                FilterChip(
+                                    selected = settings.quickTileProjectId == project.id,
+                                    onClick = { onSetQuickTileProject(project.id) },
+                                    label = { Text(project.name) },
+                                )
+                            }
                         }
                     }
                 }

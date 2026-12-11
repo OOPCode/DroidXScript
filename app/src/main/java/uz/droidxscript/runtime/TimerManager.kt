@@ -23,6 +23,7 @@ class TimerManager(
     val maxTimersPerSession: Int = MAX_TIMERS_PER_SESSION,
     val minIntervalMs: Long = MIN_INTERVAL_MS,
     val maxSleepMs: Long = MAX_SLEEP_MS,
+    val maxTimerDelayMs: Long = MAX_TIMER_DELAY_MS,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val sessions = ConcurrentHashMap<String, ConcurrentHashMap<String, Job>>()
@@ -44,8 +45,8 @@ class TimerManager(
         isCancelled: () -> Boolean,
         onFire: () -> Unit,
     ) {
-        if (delayMs < 0 || delayMs > maxSleepMs) {
-            throw IllegalArgumentException("Timeout delay must be between 0 and $maxSleepMs ms")
+        if (delayMs < 0 || delayMs > maxTimerDelayMs) {
+            throw IllegalArgumentException("Timeout delay must be between 0 and $maxTimerDelayMs ms")
         }
         if (isCancelled()) return
         val sessionTimers = sessions.computeIfAbsent(sessionId) { ConcurrentHashMap() }
@@ -85,8 +86,8 @@ class TimerManager(
         isCancelled: () -> Boolean,
         onFire: () -> Unit,
     ) {
-        if (intervalMs < 0 || intervalMs > maxSleepMs) {
-            throw IllegalArgumentException("Interval must be between 0 and $maxSleepMs ms")
+        if (intervalMs < 0 || intervalMs > maxTimerDelayMs) {
+            throw IllegalArgumentException("Interval must be between 0 and $maxTimerDelayMs ms")
         }
         if (isCancelled()) return
         val effectiveInterval = maxOf(intervalMs, minIntervalMs)
@@ -152,5 +153,6 @@ class TimerManager(
         const val MAX_TIMERS_PER_SESSION = 64
         const val MIN_INTERVAL_MS = 10L
         const val MAX_SLEEP_MS = 300_000L
+        const val MAX_TIMER_DELAY_MS = 24L * 60L * 60L * 1000L
     }
 }

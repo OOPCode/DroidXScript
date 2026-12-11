@@ -661,6 +661,25 @@ class AccessController(
         }
     }
 
+    fun checkCallbackAdapterClass(className: String) {
+        val clean = className.trim()
+        if (isExplicitlyDeniedName(clean)) {
+            throw ReflectionException(
+                ReflectionErrorCode.ACCESS_DENIED,
+                "Callback adapter '$clean' is denylisted",
+            )
+        }
+        if (policy.mode == ReflectionAccessMode.STRICT &&
+            clean !in policy.allowedListenerInterfaces &&
+            !isExplicitlyAllowedName(clean)
+        ) {
+            throw ReflectionException(
+                ReflectionErrorCode.ACCESS_DENIED,
+                "Callback adapter '$clean' is not allowlisted",
+            )
+        }
+    }
+
     private fun checkJvmArrayDescriptor(descriptor: String) {
         var idx = 0
         while (idx < descriptor.length && descriptor[idx] == '[') {

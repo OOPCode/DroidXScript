@@ -101,4 +101,88 @@ class ModuleBridgeModuleTest {
         assertError("./huge.js", BridgeErrorCode.QUOTA_EXCEEDED)
         assertError("./missing.js", BridgeErrorCode.IO_ERROR)
     }
+
+    @Test
+    fun modulesLoad_supportsParentTraversalJsonCjsMjsAndDirectoryIndex() = runTest {
+        val baseDir = tempFolder.newFolder("app_files_nested")
+        val fsStore = WorkspaceFileStore(baseDir)
+        fsStore.writeText("utils/math.cjs", "exports.mul = (a, b) => a * b;")
+        fsStore.writeText("utils/config.json", """{"env":"prod"}""")
+        fsStore.writeText("lib/index.js", "exports.ok = true;")
+        fsStore.writeText("esm/mod.mjs", "exports.v = 7;")
+
+        val provider = object : ModuleSourceProvider {
+            override suspend fun listModules(ownerId: String): List<String> = emptyList()
+            override suspend fun loadSource(ownerId: String, candidatePath: String): Pair<String, String>? = null
+            override fun workspaceFileStore(ownerId: String): WorkspaceFileStore = fsStore
+        }
+        val dispatcher = BridgeDispatcher(listOf(ModuleBridgeModule(provider)))
+        val ctx = BridgeContext(scriptId = "p1", sessionId = "s1")
+
+        // Relative ../ from nested parentFilename resolves cleanly
+        val mulResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "1",
+                    "modules.load",
+                    JSONObject().put("specifier", "../utils/math").put("parentFilename", "services/api.js"),
+                ),
+                ctx,
+            )
+        )
+        assertTrue(mulResp.getBoolean("success"))
+        assertEquals("utils/math.cjs", mulResp.getJSONObject("result").getString("name"))
+
+        // JSON module
+        val jsonResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "2",
+                    "modules.load",
+                    JSONObject().put("specifier", "./config").put("parentFilename", "utils/math.cjs"),
+                ),
+                ctx,
+            )
+        )
+        assertTrue(jsonResp.getBoolean("success"))
+        assertEquals("utils/config.json", jsonResp.getJSONObject("result").getString("name"))
+
+        // Directory index.js
+        val idxResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "3",
+                    "modules.load",
+                    JSONObject().put("specifier", "../lib").put("parentFilename", "services/api.js"),
+                ),
+                ctx,
+            )
+        )
+        assertTrue(idxResp.getBoolean("success"))
+        assertEquals("lib/index.js", idxResp.getJSONObject("result").getString("name"))
+
+        // .mjs extension
+        val mjsResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request("4", "modules.load", JSONObject().put("specifier", "esm/mod")),
+                ctx,
+            )
+        )
+        assertTrue(mjsResp.getBoolean("success"))
+        assertEquals("esm/mod.mjs", mjsResp.getJSONObject("result").getString("name"))
+
+        // Escaping above root with ../../ is rejected with ACCESS_DENIED
+        val escapeResp = JSONObject(
+            dispatcher.dispatch(
+                InboundBridgeMessage.Request(
+                    "5",
+                    "modules.load",
+                    JSONObject().put("specifier", "../../etc/passwd").put("parentFilename", "services/api.js"),
+                ),
+                ctx,
+            )
+        )
+        assertFalse(escapeResp.getBoolean("success"))
+        assertEquals(BridgeErrorCode.ACCESS_DENIED.name, escapeResp.getJSONObject("error").getString("code"))
+    }
 }

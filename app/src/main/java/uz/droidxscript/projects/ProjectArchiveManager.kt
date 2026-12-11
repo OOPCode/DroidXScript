@@ -2,6 +2,7 @@ package uz.droidxscript.projects
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -18,10 +19,12 @@ import java.util.zip.ZipOutputStream
  */
 class ProjectArchiveManager(
     private val projectRepository: ProjectRepository,
+    private val envStore: ProjectEnvStore = ProjectEnvStore(projectRepository),
 ) {
     suspend fun exportProjectToZip(
         projectId: String,
         outputStream: OutputStream,
+        includeSecrets: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         val (meta, policy) = projectRepository.snapshotForArchive(projectId)
         val srcEntries = projectRepository.listFiles(projectId, ProjectFileArea.SRC)
@@ -39,6 +42,28 @@ class ProjectArchiveManager(
                 entryName = ProjectRepository.POLICY_FILE,
                 bytes = policy.toJson().toString(2).toByteArray(Charsets.UTF_8),
             )
+            if (includeSecrets) {
+                val envEntries = envStore.listEntries(projectId)
+                if (envEntries.isNotEmpty()) {
+                    val arr = JSONArray()
+                    for (entry in envEntries) {
+                        arr.put(
+                            JSONObject()
+                                .put("key", entry.key)
+                                .put("value", entry.value)
+                                .put("isSecret", entry.isSecret)
+                        )
+                    }
+                    val envBytes = JSONObject()
+                        .put("version", ProjectEnvStore.ENV_SCHEMA_VERSION)
+                        .put("entries", arr)
+                        .toString(2)
+                        .toByteArray(Charsets.UTF_8)
+                    if (envBytes.size <= ProjectRepository.MAX_PROJECT_FILE_BYTES) {
+                        writeZipEntry(zip, ProjectRepository.ENV_FILE, envBytes)
+                    }
+                }
+            }
 
             for (entry in srcEntries) {
                 val bytes = projectRepository.readFileBytes(projectId, ProjectFileArea.SRC, entry.relativePath)
@@ -87,6 +112,7 @@ class ProjectArchiveManager(
     ): ProjectMetadata = withContext(Dispatchers.IO) {
         var metaJson: JSONObject? = null
         var policyJson: JSONObject? = null
+        var envJson: JSONObject? = null
         val srcFiles = LinkedHashMap<String, ByteArray>()
         val dataFiles = LinkedHashMap<String, ByteArray>()
 
@@ -118,6 +144,9 @@ class ProjectArchiveManager(
                         normalizedName == ProjectRepository.POLICY_FILE -> {
                             policyJson = JSONObject(bytes.toString(Charsets.UTF_8))
                         }
+                        normalizedName == ProjectRepository.ENV_FILE -> {
+                            envJson = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull()
+                        }
                         normalizedName.startsWith("${ProjectFileArea.SRC.dirName}/") -> {
                             val rel = normalizedName.removePrefix("${ProjectFileArea.SRC.dirName}/")
                             srcFiles[rel] = bytes
@@ -141,18 +170,32 @@ class ProjectArchiveManager(
         val keepAlive = metaJson?.optBoolean("keepAlive", false) ?: false
         val autoStartOnBoot = metaJson?.optBoolean("autoStartOnBoot", false) ?: false
         val wakeLock = metaJson?.optBoolean("wakeLock", false) ?: false
+        val restartOnCrash = metaJson?.optBoolean("restartOnCrash", false) ?: false
         val policy = ProjectPolicy.fromJson(policyJson)
 
-        projectRepository.createImportedProject(
+        val imported = projectRepository.createImportedProject(
             preferredName = parsedName,
             entryPoint = entryPoint,
             keepAlive = keepAlive,
             autoStartOnBoot = autoStartOnBoot,
             wakeLock = wakeLock,
+            restartOnCrash = restartOnCrash,
             policy = policy,
             srcFiles = srcFiles,
             dataFiles = dataFiles,
         )
+        val envArray = envJson?.optJSONArray("entries")
+        if (envArray != null) {
+            for (i in 0 until envArray.length()) {
+                val item = envArray.optJSONObject(i) ?: continue
+                val key = item.optString("key", "").trim()
+                if (key.isEmpty()) continue
+                val value = item.optString("value", "")
+                val isSecret = item.optBoolean("isSecret", true)
+                runCatching { envStore.set(imported.id, key, value, isSecret = isSecret) }
+            }
+        }
+        imported
     }
 
     private fun writeZipEntry(zip: ZipOutputStream, entryName: String, bytes: ByteArray) {
