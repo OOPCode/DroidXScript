@@ -840,27 +840,36 @@ class MainViewModel(
         viewModelScope.launch {
             workspaceMutex.withLock {
                 try {
-                    autosaveJob?.cancel()
-                    autosaveJob = null
+                    val active = _workspaceState.value
+                    if (active.activeProjectId != projectId) return@withLock
+                    val deletingOpenFile = active.activeFileArea == area && active.activeFilePath == path
+                    if (!deletingOpenFile && !flushPendingSaveLocked()) {
+                        _dialogState.value = WorkspaceDialogState.DeleteFile(
+                            area, path, error = _workspaceState.value.feedbackMessage ?: "Save failed",
+                        )
+                        return@withLock
+                    }
                     val updatedMeta = projectRepository.deleteFile(projectId, area, path)
                     val projects = projectRepository.listProjects()
-                    val cur = _workspaceState.value
-                    val nextArea = if (cur.activeFileArea == area && cur.activeFilePath == path) {
-                        ProjectFileArea.SRC
+                    if (deletingOpenFile) {
+                        loadProjectIntoUiLocked(
+                            project = updatedMeta,
+                            allProjects = projects,
+                            requestedPath = updatedMeta.entryPoint,
+                            requestedArea = ProjectFileArea.SRC,
+                        )
                     } else {
-                        cur.activeFileArea
+                        // Preserve any edits made while the repository was deleting the other file.
+                        val files = projectRepository.listFiles(projectId, area)
+                        _workspaceState.update { current ->
+                            current.copy(
+                                projects = projects,
+                                activeEntryPoint = updatedMeta.entryPoint,
+                                srcFiles = if (area == ProjectFileArea.SRC) files else current.srcFiles,
+                                dataFiles = if (area == ProjectFileArea.DATA) files else current.dataFiles,
+                            )
+                        }
                     }
-                    val nextPath = if (cur.activeFileArea == area && cur.activeFilePath == path) {
-                        updatedMeta.entryPoint
-                    } else {
-                        cur.activeFilePath
-                    }
-                    loadProjectIntoUiLocked(
-                        project = updatedMeta,
-                        allProjects = projects,
-                        requestedPath = nextPath,
-                        requestedArea = nextArea,
-                    )
                     _dialogState.value = WorkspaceDialogState.None
                     _workspaceState.update { it.copy(feedbackMessage = "Deleted ${area.dirName}/$path") }
                 } catch (e: IllegalArgumentException) {
