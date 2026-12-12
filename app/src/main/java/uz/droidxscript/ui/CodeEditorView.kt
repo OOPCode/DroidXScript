@@ -118,16 +118,16 @@ fun CodeEditorView(
         }
     }
 
+    val text = fieldValue.text
+    val lines = remember(text) { EditorLines(text) }
+    val highlightedLine = if (isJavaScriptFile) errorLine else null
+    val (cursorLine, cursorCol) = lines.position(fieldValue.selection.end)
+    val lineCount = lines.size
+
     val isDark = isSystemInDarkTheme()
     val vScroll = rememberScrollState()
     val hScroll = rememberScrollState()
 
-    val (cursorLine, cursorCol) = remember(fieldValue.text, fieldValue.selection) {
-        computeLineAndCol(fieldValue.text, fieldValue.selection.end)
-    }
-    val lineCount = remember(fieldValue.text) {
-        fieldValue.text.count { it == '\n' } + 1
-    }
     val matches = remember(fieldValue.text, findQuery, caseSensitive, showFindReplace) {
         if (!showFindReplace || findQuery.isEmpty()) emptyList()
         else findAllMatches(fieldValue.text, findQuery, caseSensitive)
@@ -409,13 +409,14 @@ fun CodeEditorView(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
+                        .testTag("editor_code_viewport")
                         .verticalScroll(vScroll)
                         .heightIn(min = minViewportHeight),
                 ) {
                     LineNumberGutter(
                         lineCount = lineCount,
                         currentLine = cursorLine,
-                        errorLine = if (isJavaScriptFile) errorLine else null,
+                        errorLine = highlightedLine,
                         modifier = Modifier.heightIn(min = minViewportHeight),
                     )
 
@@ -437,10 +438,10 @@ fun CodeEditorView(
                             onValueChange = { next -> updateFromUserEdit(next, applyIndent = true) },
                             textStyle = codeTextStyle,
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            visualTransformation = remember(isDark, errorLine, isJavaScriptFile) {
+                            visualTransformation = remember(isDark, highlightedLine, isJavaScriptFile) {
                                 JsSyntaxVisualTransformation(
                                     isDark = isDark,
-                                    errorLine = if (isJavaScriptFile) errorLine else null,
+                                    errorLine = highlightedLine,
                                     enabled = isJavaScriptFile,
                                 )
                             },
@@ -548,34 +549,10 @@ private fun LineNumberGutter(
     }
 }
 
-private fun computeLineAndCol(text: String, offset: Int): Pair<Int, Int> {
-    val clamped = offset.coerceIn(0, text.length)
-    var line = 1
-    var lastNewline = -1
-    for (i in 0 until clamped) {
-        if (text[i] == '\n') {
-            line++
-            lastNewline = i
-        }
-    }
-    val col = clamped - lastNewline
-    return line to col
-}
-
 private fun findAllMatches(
     text: String,
     query: String,
     caseSensitive: Boolean,
-): List<TextRange> {
-    if (query.isEmpty() || text.isEmpty()) return emptyList()
-    val out = ArrayList<TextRange>()
-    var idx = 0
-    while (idx <= text.length - query.length) {
-        val found = text.indexOf(query, startIndex = idx, ignoreCase = !caseSensitive)
-        if (found < 0) break
-        out.add(TextRange(found, found + query.length))
-        idx = found + query.length.coerceAtLeast(1)
-        if (out.size >= 500) break
-    }
-    return out
+): List<TextRange> = findEditorMatches(text, query, caseSensitive, limit = 500).map {
+    TextRange(it, it + query.length)
 }
